@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">PaperClip</string>
+    <string name="share_to_mac">Send to Mac · PaperClip</string>
+    <string name="clipboard_tile">Send clipboard</string>
+    <string name="device_widget">PaperClip connection</string>
+    <string name="bytes_transferred">%1$s transferred</string>
+    <string name="widget_clipboard">Clipboard</string>
+    <string name="widget_transfers">Transfers</string>
+    <string name="open_on_mac">Open on Mac</string>
+</resources>

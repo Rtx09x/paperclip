@@ -1,0 +1,10 @@
+<resources>
+    <color name="companion_canvas">#151715</color>
+    <color name="companion_nav">#242824</color>
+    <color name="companion_ink">#E5EBE6</color>
+    <color name="companion_muted">#ACB9AF</color>
+    <color name="companion_divider">#373E38</color>
+    <color name="companion_accent">#A1D1B9</color>
+    <color name="companion_on_accent">#12372B</color>
+    <color name="companion_tint">#263E33</color>
+</resources>
