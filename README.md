@@ -1,12 +1,13 @@
-<img align="left" src="Packaging/Tide.svg" width="82" alt="">
+<img src="docs/assets/paperclip-header.svg" width="100%" alt="PaperClip">
 
-# PaperClip
+Music and calendar in your MacBook notch. Share files, links, and clipboard items with Android.
 
-Music and calendar in your MacBook notch. Pair an Android phone to share files, links, and clipboard items across screens.
-
-**[Download for Mac (Apple silicon)](https://github.com/Rtx09x/paperclip/releases/download/v0.1.1/PaperClip-Mac.dmg)** · **[Download for Android](https://github.com/Rtx09x/paperclip/releases/download/v0.1.1/PaperClip-Android.apk)** · [Website](https://rtx09x.github.io/paperclip/) · [Installation notes](https://github.com/Rtx09x/paperclip/releases/tag/v0.1.1)
+[![Download for Mac — Apple silicon, DMG](docs/assets/download-mac.svg)](https://github.com/Rtx09x/paperclip/releases/latest/download/PaperClip-Mac.dmg)
+[![Download for Android — Android 9+, APK](docs/assets/download-android.svg)](https://github.com/Rtx09x/paperclip/releases/latest/download/PaperClip-Android.apk)
 
 [![Watch the PaperClip launch film](website/public/media/launch-poster.jpg)](https://rtx09x.github.io/paperclip/#cinema-stage)
+
+[Explore the website](https://rtx09x.github.io/paperclip/) · [Installation notes](https://github.com/Rtx09x/paperclip/releases/latest)
 
 **Start on the Mac.** Hover over the notch to see what’s playing, check your calendar, or start a timer. Swipe down with two fingers to change pages and swipe up to close. The Mac app works on its own. Pairing adds shortcuts like ringing your phone and taking a photo directly to the Mac clipboard.
 

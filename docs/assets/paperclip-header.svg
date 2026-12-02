@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 142" width="900" height="142" role="img" aria-label="PaperClip">
+<defs><linearGradient id="sea"><stop stop-color="#10282d"/><stop offset="1" stop-color="#18464a"/></linearGradient><clipPath id="edge"><rect width="900" height="142" rx="18"/></clipPath></defs>
+<g clip-path="url(#edge)"><rect width="900" height="142" fill="url(#sea)"/>
+<g fill="none" stroke="#73dbc5" transform="translate(660,-68) rotate(-28 90 120)">
+<rect x="0" y="0" width="180" height="320" rx="90" opacity=".19" stroke-width="22"/>
+<rect x="40" y="40" width="100" height="240" rx="50" opacity=".12" stroke-width="12"/></g>
+<g transform="translate(28 27) scale(.086)">
+<!-- Paperclip glyph: Font Awesome Pro v7.3.1 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license (Commercial License) Copyright 2026 Fonticons, Inc. -->
+<defs><linearGradient id="field" x1="0%" y1="0%" x2="85%" y2="100%"><stop stop-color="#B4F9CF"/><stop offset=".52" stop-color="#72DFC5"/><stop offset="1" stop-color="#36A8BB"/></linearGradient></defs>
+<path fill="url(#field)" d="M334 63H690C894 63 961 130 961 334V690C961 894 894 961 690 961H334C130 961 63 894 63 690V334C63 130 130 63 334 63Z"/>
+<path transform="translate(166 173) scale(1.12)" fill="#102F38" d="M288.6 76.8C344.8 20.6 436 20.6 492.2 76.8C548.4 133 548.4 224.2 492.2 280.4L328.2 444.4C293.8 478.8 238.1 478.8 203.7 444.4C169.3 410 169.3 354.3 203.7 319.9L356.5 167.3C369 154.8 389.3 154.8 401.8 167.3C414.3 179.8 414.3 200.1 401.8 212.6L249 365.3C239.6 374.7 239.6 389.9 249 399.2C258.4 408.5 273.6 408.6 282.9 399.2L446.9 235.2C478.1 204 478.1 153.3 446.9 122.1C415.7 90.9 365 90.9 333.8 122.1L169.8 286.1C116.7 339.2 116.7 425.3 169.8 478.4C222.9 531.5 309 531.5 362.1 478.4L492.3 348.3C504.8 335.8 525.1 335.8 537.6 348.3C550.1 360.8 550.1 381.1 537.6 393.6L407.4 523.6C329.3 601.7 202.7 601.7 124.6 523.6C46.5 445.5 46.5 318.9 124.6 240.8L288.6 76.8z"/></g>
+<text x="136" y="90" fill="#f2fff9" font-family="Helvetica Neue,Arial,sans-serif" font-size="55" font-weight="700" letter-spacing="-2">PaperClip</text></g></svg>
