@@ -25,3 +25,7 @@ Keep release keystores, passwords, and machine-specific SDK settings outside Git
 Local Mac signing supports testing and permission persistence. Public Mac distribution requires a Developer ID signature and notarization. On Android, verify the release APK with the SDK’s `apksigner verify --verbose --print-certs` and test the actual install route with Play Protect enabled. Notification listener access can affect sideload installation.
 
 See the [build specification](BUILD-SPEC.md) for product behavior and the [Mac delivery notes](MAC-DELIVERY.md) for historical engineering and device checks.
+
+## Website
+
+From `website/`, run `bun install --frozen-lockfile` and `bun run dev`. The launch film and its poster live in `website/public/media/`. Changes to the website on main deploy to [GitHub Pages](https://rtx09x.github.io/paperclip/) automatically.
