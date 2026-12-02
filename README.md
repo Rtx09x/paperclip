@@ -45,3 +45,9 @@ Pair only the devices you want to share with. Enable Calendar for events, Access
 ## Support
 
 <a href="https://buymeacoffee.com/rtx09x"><img src="android/app/src/main/res/drawable-nodpi/buy_me_a_coffee.png" width="160" alt="Buy me a coffee"></a>
+
+## License
+
+PaperClip’s original code and documentation are available under the [MIT License](LICENSE).
+
+Third-party components and artwork retain their own terms. See the notices for [DynamicLanding](Vendor/DynamicLanding/LICENSE), [MediaRemoteAdapter](Vendor/MediaRemoteAdapter/LICENSE), and the Font Awesome Pro glyph used in the [PaperClip icon](Packaging/Tide.svg). The Buy Me a Coffee badge belongs to its respective owner.
