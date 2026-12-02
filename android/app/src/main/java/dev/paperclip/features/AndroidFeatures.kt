@@ -4,12 +4,11 @@ import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
-import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.BatteryManager
-import android.os.Build
+import android.os.SystemClock
 import android.provider.Settings
+import dev.paperclip.connection.bleFeatureTypes
+import dev.paperclip.connection.bleMessageTypes
 import org.json.JSONObject
 import java.util.Locale
 
@@ -21,24 +20,31 @@ class AndroidFeatures(
 ) {
     private val app = context.applicationContext
     private val settings = app.getSharedPreferences("paperclip_features", Context.MODE_PRIVATE)
+    internal val directLinks = DirectLinkOpening(app)
     private val systemNotifications = FeatureNotifications(app)
+    internal val photos = PhonePhotoRequests(app, settings, systemNotifications, ::emit, ::fail, changed)
     private val clipboard = DeviceClipboard(app)
     private val ringing = FindPhone(app, systemNotifications) { active ->
         emit(message("ringState").put("active", active))
     }
-    private val mirrors = NotificationMirror(app, ::emit)
-    private val localMedia = PhoneMedia(app, ::emit)
+    private val appCalls = AppCallNotifications(app, ::emit, ::fail)
+    private val mirrors = NotificationMirror(app, ::emit, appCalls::handles)
+    private val localMedia = PhoneMedia(app, ::emit) { packet ->
+        phonePlayback = packet?.let(::parseMedia)
+        changed()
+    }
     private val remoteMedia = ComputerMedia(app, systemNotifications, ::sendMediaCommand)
     private val calls = PhoneCalls(app, ::emit)
+    internal val battery = BatterySync(app, settings, systemNotifications, ::emit, changed)
+    var autoOpenSharedLinks: Boolean
+        get() = settings.getBoolean("autoOpenSharedLinks", true)
+        set(value) { settings.edit().putBoolean("autoOpenSharedLinks", value).apply(); changed() }
+
     private var running = false
     private var connected = false
-    var wifiAvailable = false
-        private set
-    private var lastBattery: Battery? = null
+    private var wifiAvailable = false
     private var requestedMedia = false
-    private var alertedLowBattery = false
 
-    data class Battery(val level: Int, val charging: Boolean)
     data class RemoteMedia(
         val title: String,
         val artist: String,
@@ -48,17 +54,39 @@ class AndroidFeatures(
         val duration: Long,
         val actions: Set<String>,
         val volume: Int? = null,
-    )
+        val updatedAt: Long = SystemClock.elapsedRealtime(),
+    ) {
+        fun currentPosition(): Long {
+            val elapsed = if (playing) (SystemClock.elapsedRealtime() - updatedAt).coerceAtLeast(0) else 0
+            val advanced = position.coerceAtLeast(0) + elapsed
+            return if (duration > 0) advanced.coerceAtMost(duration) else advanced
+        }
+    }
 
-    var remoteBattery: Battery? = null
-        private set
     var media: RemoteMedia? = null
         private set
+    var phonePlayback: RemoteMedia? = null
+        private set
+    fun controlPhone(action: String) = localMedia.command(message("mediaCommand").put("action", action))
+
+    internal val macArtwork get() = remoteMedia.artwork
     val notificationAccess: Boolean
         get() = app.getSystemService(NotificationManager::class.java)
             .isNotificationListenerAccessGranted(PaperClipNotificationListener.component(app))
     val callAccess: Boolean get() = calls.hasStateAccess
     val callControlAccess: Boolean get() = calls.hasAnswerAccess
+
+    var macClipboardRequestsEnabled: Boolean
+        get() = settings.getBoolean("mac_clipboard_requests", false)
+        set(value) = setPreference("mac_clipboard_requests", value)
+
+    internal fun sendRequestedClipboard(context: Context, requestId: String?): Boolean =
+        connected && clipboardSendEnabled && macClipboardRequestsEnabled &&
+            clipboard.sendCurrent(context, explicit = false, protectSensitiveClipboard, requested = true) { item ->
+                emit(item.put("requestId", requestId))
+            }
+
+    internal fun reportClipboardUnavailable() = fail("No clipboard item could be sent from your phone.")
 
     var clipboardReceiveEnabled: Boolean
         get() = settings.getBoolean("clipboard_receive", true)
@@ -93,7 +121,7 @@ class AndroidFeatures(
         set(value) = setPreference("notification_sync", value)
 
     var mediaSyncEnabled: Boolean
-        get() = settings.getBoolean("media_sync", false)
+        get() = settings.getBoolean("media_sync", true)
         set(value) = setPreference("media_sync", value)
 
     var callSyncEnabled: Boolean
@@ -103,25 +131,6 @@ class AndroidFeatures(
     var calendarRemindersEnabled: Boolean
         get() = settings.getBoolean("calendar_reminders", true)
         set(value) = setPreference("calendar_reminders", value)
-
-    var batteryAlertsEnabled: Boolean
-        get() = settings.getBoolean("battery_alerts", false)
-        set(value) {
-            if (batteryAlertsEnabled == value) return
-            settings.edit().putBoolean("battery_alerts", value).apply()
-            checkRemoteBattery()
-            changed()
-        }
-
-    var batteryAlertThreshold: Int
-        get() = settings.getInt("battery_alert_threshold", 20).coerceIn(5, 50)
-        set(value) {
-            val threshold = value.coerceIn(5, 50)
-            if (batteryAlertThreshold == threshold) return
-            settings.edit().putInt("battery_alert_threshold", threshold).apply()
-            checkRemoteBattery()
-            changed()
-        }
 
     fun notificationAppEnabled(packageName: String): Boolean =
         packageName !in settings.getStringSet("notification_excluded", emptySet()).orEmpty()
@@ -134,12 +143,6 @@ class AndroidFeatures(
         changed()
     }
 
-    private val batteryReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            readBattery(intent)
-        }
-    }
-
     fun start() {
         if (running) return
         running = true
@@ -150,6 +153,9 @@ class AndroidFeatures(
     fun close() {
         if (!running) return
         onDisconnected()
+        clearAppCalls()
+        calls.stop()
+        photos.clear()
         running = false
         FeatureActionReceiver.handler = null
         PaperClipNotificationListener.connectionChanged = null
@@ -159,70 +165,72 @@ class AndroidFeatures(
         if (!running || connected) return
         connected = true
         wifiAvailable = wifi
-        val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-        val latest = if (Build.VERSION.SDK_INT >= 33) {
-            app.registerReceiver(batteryReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            @Suppress("UnspecifiedRegisterReceiverFlag")
-            app.registerReceiver(batteryReceiver, filter)
-        }
-        latest?.let(::readBattery)
+        battery.start()
         refreshPermissions()
     }
 
     fun setWifiAvailable(wifi: Boolean) {
         if (!connected || wifiAvailable == wifi) return
         wifiAvailable = wifi
-        if (!wifi) {
-            requestedMedia = false
-            systemNotifications.cancelPeerPrompts(wifiOnly = true)
-            resetRemoteMedia()
-        }
+        requestedMedia = false
         refreshPermissions()
+        if (mediaSyncEnabled) localMedia.replay()
     }
 
     fun onDisconnected() {
         if (!connected) return
         connected = false
         wifiAvailable = false
-        app.unregisterReceiver(batteryReceiver)
-        lastBattery = null
+        setMacRinging(false)
+        battery.stop()
         ringing.stop()
         mirrors.stop()
         localMedia.stop()
-        calls.stop()
+        // Keep observing call state across a transient transport loss.
         systemNotifications.cancelPeerPrompts()
-        remoteBattery = null
         requestedMedia = false
         resetRemoteMedia()
         changed()
     }
 
+    private fun clearAppCalls() {
+        PaperClipNotificationListener.onAppCall = null
+        PaperClipNotificationListener.onAppCallRemoved = null
+        appCalls.stop()
+    }
+
     fun refreshPermissions() {
-        val listenerReady = wifiAvailable && notificationAccess && PaperClipNotificationListener.current != null
-        if (listenerReady && notificationSyncEnabled) mirrors.start(::notificationAppEnabled)
+        val listenerReady = connected && notificationAccess && PaperClipNotificationListener.current != null
+        if (listenerReady && callSyncEnabled) {
+            if (PaperClipNotificationListener.onAppCall == null) {
+                PaperClipNotificationListener.onAppCall = appCalls::posted
+                PaperClipNotificationListener.onAppCallRemoved = appCalls::removed
+                runCatching { PaperClipNotificationListener.current?.activeNotifications }
+                    .getOrNull()?.sortedBy { it.postTime }?.forEach(appCalls::posted)
+            }
+        } else clearAppCalls()
+        if (wifiAvailable && listenerReady && notificationSyncEnabled) mirrors.start(::notificationAppEnabled)
         else mirrors.stop(notifyPeer = wifiAvailable)
 
         if (listenerReady && mediaSyncEnabled) localMedia.start()
-        else localMedia.stop(notifyPeer = wifiAvailable)
+        else localMedia.stop(notifyPeer = connected)
 
-        if (wifiAvailable && callSyncEnabled && callAccess) calls.start()
-        else calls.stop(notifyPeer = wifiAvailable)
+        if (connected && callSyncEnabled && callAccess) calls.start()
+        else calls.stop(notifyPeer = connected)
 
-        if (wifiAvailable && mediaSyncEnabled && !requestedMedia) {
+        if (connected && mediaSyncEnabled && !requestedMedia) {
             requestedMedia = emit(message("mediaRequest"))
         }
-        if (wifiAvailable) {
+        if (connected) {
             emit(message("capabilities")
-                .put("notifications", listenerReady && notificationSyncEnabled)
+                .put("notifications", wifiAvailable && listenerReady && notificationSyncEnabled)
                 .put("media", listenerReady && mediaSyncEnabled)
                 .put("mediaReceive", mediaSyncEnabled)
-                .put("photo", systemNotifications.canRequest && app.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY))
-                .put("calls", callSyncEnabled && calls.isObserving)
-                .put("dial", systemNotifications.canRequest && calls.isSupported)
-                .put("webcam", false))
+                .put("photo", photos.available)
+                .put("calls", callSyncEnabled && (calls.isObserving || listenerReady))
+                .put("dial", wifiAvailable && systemNotifications.canRequest && calls.isSupported))
         }
-        checkRemoteBattery()
+        battery.refreshAlert()
         changed()
     }
 
@@ -231,12 +239,16 @@ class AndroidFeatures(
     }
 
     fun sendClipboard(context: Context = app, explicit: Boolean = true): Boolean {
-        if (!wifiAvailable || !clipboardSendEnabled) return false
+        if (!connected || !clipboardSendEnabled) return false
         if (!explicit && clipboardSendMode != ClipboardSendMode.AUTOMATIC) return false
-        return clipboard.sendCurrent(context, explicit, protectSensitiveClipboard, ::emit)
+        return clipboard.sendCurrent(context, explicit, protectSensitiveClipboard, send = ::emit)
     }
 
-    fun sendText(text: String): Boolean = wifiAvailable && clipboardSendEnabled && text.isNotEmpty() &&
+    internal fun prepareSharedImage(uri: Uri): JSONObject? = clipboard.prepareImage(app, uri)
+
+    internal fun sendSharedImage(image: JSONObject): Boolean = clipboardSendEnabled && emit(image)
+
+    fun sendText(text: String): Boolean = connected && clipboardSendEnabled && text.isNotEmpty() &&
         text.toByteArray(Charsets.UTF_8).size <= CLIPBOARD_TEXT_BYTES &&
         emit(message("clipboard").put("text", text).put("explicit", true))
 
@@ -244,11 +256,28 @@ class AndroidFeatures(
         emit(message("link").put("url", it.toString()))
     } ?: false
 
-    fun ringPeer(): Boolean = emit(message("ring"))
-    fun stopRingPeer(): Boolean = emit(message("stopRing"))
+    var macRinging = false
+        private set
+    private val ringHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val ringExpiry = Runnable { setMacRinging(false) }
+
+    fun setMacRingRequested(active: Boolean): Boolean {
+        if (!emit(message(if (active) "ring" else "stopRing"))) return false
+        setMacRinging(active)
+        return true
+    }
+
+    private fun setMacRinging(active: Boolean) {
+        ringHandler.removeCallbacks(ringExpiry)
+        if (active) ringHandler.postDelayed(ringExpiry, 31_000)
+        if (macRinging != active) {
+            macRinging = active
+            changed()
+        }
+    }
 
     fun sendMediaCommand(action: String, position: Long? = null, volume: Int? = null): Boolean {
-        if (!wifiAvailable || !mediaSyncEnabled || action !in media?.actions.orEmpty()) return false
+        if (!connected || !mediaSyncEnabled || action !in media?.actions.orEmpty()) return false
         val command = message("mediaCommand").put("action", action)
         when (action) {
             "seek" -> command.put("position", position?.takeIf { it >= 0 } ?: return false)
@@ -263,23 +292,25 @@ class AndroidFeatures(
         val type = input.optString("type")
         if (!wifiAvailable && type !in fallbackMessages) return false
         when (type) {
-            "battery" -> {
-                val level = input.opt("level") as? Int
-                if (level != null && level in 0..100 && input.opt("charging") is Boolean) {
-                    remoteBattery = Battery(level, input.optBoolean("charging"))
-                    checkRemoteBattery()
-                    changed()
-                }
-            }
+            "battery" -> battery.receive(input)
             "ring" -> if (!ringing.start()) {
                 emit(message("ringState").put("active", false))
                 fail("The phone could not play its Find sound.")
             }
             "stopRing" -> ringing.stop()
+            "ringState" -> (input.opt("active") as? Boolean)?.let(::setMacRinging)
             "link" -> {
                 val uri = normalizedWebLink(input.optString("url"))
                 if (uri == null) fail("Android can open HTTP and HTTPS links.")
-                else if (!systemNotifications.link(uri)) fail("Allow PaperClip alerts on Android to open links.")
+                else if (!directLinks.open(uri) && !systemNotifications.link(uri)) fail("Allow PaperClip alerts on Android to open links.")
+            }
+            "getClipboard" -> {
+                if (!macClipboardRequestsEnabled || !clipboardSendEnabled) {
+                    fail("Enable Allow Paste from Phone in PaperClip’s Android settings.")
+                } else if (!directLinks.launch(Intent(app, dev.paperclip.GetClipboardActivity::class.java)
+                        .putExtra("requestId", input.opt("requestId") as? String))) {
+                    fail("Unlock your phone and enable direct opening in PaperClip’s Android settings.")
+                }
             }
             "clipboard" -> {
                 if (!clipboardReceiveEnabled) fail("Clipboard receiving is turned off on Android.")
@@ -291,17 +322,13 @@ class AndroidFeatures(
             "notificationDismiss" -> if (!mirrors.dismiss(input.optString("id"))) {
                 fail("The notification can no longer be dismissed.")
             }
-            "mediaRequest" -> localMedia.replay()
+            "mediaRequest" -> if (mediaSyncEnabled) localMedia.replay()
             "mediaState" -> if (mediaSyncEnabled) updateRemoteMedia(input)
-            "mediaCommand" -> if (!localMedia.command(input)) fail("The phone media session cannot perform that action.")
-            "calendarReminder" -> if (calendarRemindersEnabled) systemNotifications.reminder(input)
-            "photoRequest" -> {
-                if (!app.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
-                    fail("This phone does not expose a camera.")
-                } else if (!systemNotifications.photo()) {
-                    fail("Allow PaperClip alerts on Android to receive photo requests.")
-                }
+            "mediaCommand" -> if (!mediaSyncEnabled || !localMedia.command(input)) {
+                fail("The phone media session cannot perform that action.")
             }
+            "calendarReminder" -> if (calendarRemindersEnabled) systemNotifications.reminder(input)
+            "photoRequest" -> photos.handle(input, bluetooth = !wifiAvailable)
             "dial" -> {
                 val number = input.optString("number")
                 if (!calls.isSupported || !number.matches(Regex("\\+?[0-9]{3,18}"))) {
@@ -310,7 +337,25 @@ class AndroidFeatures(
                     fail("Allow PaperClip alerts on Android to receive dial requests.")
                 }
             }
-            "callCommand" -> if (!calls.command(input)) fail("Android could not perform the requested call action.")
+            "callRefresh" -> {
+                val id = input.optString("id")
+                val restored = if (id.isEmpty()) false else appCalls.replay(id) || calls.replay(id)
+                if (!restored && !appCalls.replay() && !calls.replay() && id.isNotEmpty()) {
+                    emit(message("callState").put("id", id).put("state", "ended"))
+                }
+            }
+            "callCommand" -> {
+                val id = input.optString("id")
+                when {
+                    appCalls.owns(id) -> if (!appCalls.command(input)) fail("This app call no longer offers that action.")
+                    calls.owns(id) -> if (!calls.command(input)) fail("The phone dialer could not perform that action.")
+                    else -> {
+                        emit(message("callState").put("id", id).put("state", "ended"))
+                        if (!appCalls.replay()) calls.replay()
+                        fail("The call changed before the action arrived. Check the current call.")
+                    }
+                }
+            }
             "capabilities", "error" -> Unit
             else -> return false
         }
@@ -321,8 +366,14 @@ class AndroidFeatures(
         if (!input.optBoolean("available")) {
             resetRemoteMedia()
         } else {
-            val actions = input.optJSONArray("actions")
-            media = RemoteMedia(
+            media = parseMedia(input).also { remoteMedia.show(it, input.optString("artwork").takeIf { art -> art.isNotEmpty() }) }
+        }
+        changed()
+    }
+
+    private fun parseMedia(input: JSONObject): RemoteMedia {
+        val actions = input.optJSONArray("actions")
+        return RemoteMedia(
                 input.optString("title").take(300),
                 input.optString("artist").take(300),
                 input.optString("source").take(180),
@@ -332,9 +383,7 @@ class AndroidFeatures(
                 (0 until (actions?.length() ?: 0).coerceAtMost(12))
                     .mapNotNull { actions?.optString(it)?.takeIf(implementedMediaActions::contains) }.toSet(),
                 input.optInt("volume", -1).takeIf { it in 0..100 },
-            ).also { remoteMedia.show(it, input.optString("artwork").takeIf { art -> art.isNotEmpty() }) }
-        }
-        changed()
+        )
     }
 
     private fun resetRemoteMedia() {
@@ -351,31 +400,6 @@ class AndroidFeatures(
         refreshPermissions()
     }
 
-    private fun checkRemoteBattery() {
-        val battery = remoteBattery
-        if (!batteryAlertsEnabled || battery?.charging == true || (battery?.level ?: 0) > batteryAlertThreshold) {
-            alertedLowBattery = false
-            systemNotifications.hideBatteryAlert()
-        } else if (battery != null && !alertedLowBattery) {
-            alertedLowBattery = systemNotifications.batteryAlert(battery.level)
-        }
-    }
-
-    private fun readBattery(intent: Intent) {
-        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
-        if (level < 0 || scale <= 0) return
-        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
-        val battery = Battery(
-            (level.toLong() * 100 / scale).toInt().coerceIn(0, 100),
-            status == BatteryManager.BATTERY_STATUS_CHARGING ||
-                status == BatteryManager.BATTERY_STATUS_FULL && intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0,
-        )
-        if (battery != lastBattery && emit(message("battery").put("level", battery.level).put("charging", battery.charging))) {
-            lastBattery = battery
-        }
-    }
-
     private fun handleLocalAction(action: String) {
         if (action == "stopRing") ringing.stop() else sendMediaCommand(action)
     }
@@ -390,7 +414,7 @@ class AndroidFeatures(
 
 internal const val MAX_FEATURE_BYTES = 512 * 1024 - 16
 internal const val CLIPBOARD_TEXT_BYTES = 240_000
-private val fallbackMessages = setOf("battery", "ring", "stopRing", "link", "error")
+private val fallbackMessages = bleFeatureTypes + bleMessageTypes
 internal val implementedMediaActions = setOf("play", "pause", "next", "previous", "seek", "volume")
 internal fun message(type: String): JSONObject = JSONObject().put("type", type)
 

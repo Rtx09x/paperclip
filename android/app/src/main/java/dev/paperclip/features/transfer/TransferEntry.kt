@@ -33,9 +33,12 @@ internal class TransferRecord(
     var sha256: String? = null,
     var destination: Uri? = null,
     var commitUri: Uri? = null,
-    var commitName: String? = null
+    var commitName: String? = null,
+    var photoRequestId: String? = null
 ) {
+    var historyCleared = false
     var sentEnd = false
+    var binaryChunks = false
     val id get() = entry.id
     val terminal get() = entry.status in terminalStatuses
 
@@ -53,12 +56,14 @@ internal class TransferRecord(
         put("remotePause", remotePause)
         put("offered", offered)
         put("pendingCancellation", pendingCancellation)
+        if (historyCleared) put("historyCleared", true)
         put("retired", retired)
         put("outboxSource", outboxSource?.toString())
         put("sha256", sha256)
         put("destination", destination?.toString())
         put("commitUri", commitUri?.toString())
         put("commitName", commitName)
+        put("photoRequestId", photoRequestId)
     }
 
     companion object {
@@ -89,8 +94,9 @@ internal class TransferRecord(
                 sha256 = optionalString("sha256"),
                 destination = optionalString("destination")?.let(Uri::parse),
                 commitUri = optionalString("commitUri")?.let(Uri::parse),
-                commitName = optionalString("commitName")
-            )
+                commitName = optionalString("commitName"),
+                photoRequestId = optionalString("photoRequestId")
+            ).apply { historyCleared = json.optBoolean("historyCleared") }
         }
 
         private fun JSONObject.optionalString(key: String) = opt(key) as? String

@@ -29,6 +29,50 @@ enum LinkWire {
         return size
     }
 
+    // Authenticated file payload: zero marker, byte-length of ID, big-endian
+    // 64-bit offset, UTF-8 ID, then the chunk. JSON messages retain their format.
+    static let binaryChunkSize = 480 * 1024
+    private static let fileChunkHeaderSize = 10
+
+    static func encode(_ message: [String: Any]) throws -> Data {
+        guard let chunk = message["data"] as? Data else {
+            guard JSONSerialization.isValidJSONObject(message) else { throw WireError.invalidMessage }
+            return try JSONSerialization.data(withJSONObject: message, options: .withoutEscapingSlashes)
+        }
+        guard message["type"] as? String == "fileChunk",
+              let id = message["id"] as? String, (1...128).contains(id.utf8.count),
+              let offset = message["offset"] as? Int64, offset >= 0,
+              (1...binaryChunkSize).contains(chunk.count) else { throw WireError.invalidMessage }
+        var payload = Data(capacity: fileChunkHeaderSize + id.utf8.count + chunk.count)
+        payload.append(0)
+        payload.append(UInt8(id.utf8.count))
+        withUnsafeBytes(of: offset.bigEndian) { payload.append(contentsOf: $0) }
+        payload.append(contentsOf: id.utf8)
+        payload.append(chunk)
+        return payload
+    }
+
+    static func decodeJSON(_ plaintext: Data) throws -> [String: Any] {
+        guard let message = try JSONSerialization.jsonObject(with: plaintext) as? [String: Any],
+              let type = message["type"] as? String, !type.isEmpty else {
+            throw WireError.invalidMessage
+        }
+        return message
+    }
+
+    private static func decodeBinaryChunk(_ plaintext: Data) throws -> [String: Any] {
+        guard plaintext.count >= fileChunkHeaderSize else { throw WireError.invalidMessage }
+        let idSize = Int(plaintext[1])
+        let dataStart = fileChunkHeaderSize + idSize
+        guard (1...128).contains(idSize), (1...binaryChunkSize).contains(plaintext.count - dataStart),
+              let id = String(data: plaintext[fileChunkHeaderSize..<dataStart], encoding: .utf8) else {
+            throw WireError.invalidMessage
+        }
+        let offset = plaintext.withUnsafeBytes { Int64(bigEndian: $0.loadUnaligned(fromByteOffset: 2, as: Int64.self)) }
+        guard offset >= 0 else { throw WireError.invalidMessage }
+        return ["type": "fileChunk", "id": id, "offset": offset, "data": plaintext.dropFirst(dataStart)]
+    }
+
     struct Cipher {
         private let key: SymmetricKey
         private var counter: UInt64 = 0
@@ -64,11 +108,8 @@ enum LinkWire {
                 tag: record.suffix(tagSize)
             )
             let plaintext = try AES.GCM.open(sealed, using: key)
-            guard let message = try JSONSerialization.jsonObject(with: plaintext) as? [String: Any],
-                  let type = message["type"] as? String, !type.isEmpty else {
-                throw WireError.invalidMessage
-            }
-            return message
+            if plaintext.first == 0 { return try decodeBinaryChunk(plaintext) }
+            return try decodeJSON(plaintext)
         }
 
         private mutating func nonce() throws -> AES.GCM.Nonce {
@@ -95,11 +136,22 @@ enum LinkRoute {
         self == .bluetooth ? "ble/\(direction)" : direction
     }
 
-    func allows(_ message: [String: Any]) -> Bool {
+    func allows(_ message: [String: Any], bluetoothPayloads: Bool = false) -> Bool {
+        guard let type = message["type"] as? String else { return false }
+        return allows(type: type, bluetoothPayloads: bluetoothPayloads)
+    }
+
+    func allows(type: String, bluetoothPayloads: Bool) -> Bool {
         if self == .wifi { return true }
-        switch message["type"] as? String {
-        case "ping", "pong", "presence", "battery", "ring", "stopRing", "ringState", "link", "error": return true
-        default: return false
+        switch type {
+        case "ping", "pong", "presence", "battery", "ring", "stopRing", "ringState",
+             "callState", "callRefresh", "callCommand", "link", "error", "proximity", "proximitySample":
+            return true
+        case "clipboard", "getClipboard", "mediaState", "mediaRequest", "mediaCommand",
+             "photoRequest", "photoCanceled", "photoResult":
+            return bluetoothPayloads
+        default:
+            return false
         }
     }
 }

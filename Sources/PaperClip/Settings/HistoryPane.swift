@@ -9,17 +9,21 @@ struct HistoryPane: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("History", selection: $tab) {
-                Text("Transfers").tag(0)
-                Text("Notifications").tag(1)
+            VStack(alignment: .leading, spacing: 12) {
+                Picker("History", selection: $tab) {
+                    Text("Transfers").tag(0)
+                    Text("Notifications").tag(1)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding()
+            .frame(maxWidth: 660)
+            .padding(.horizontal, 22)
+            .padding(.top, 15)
+            .padding(.bottom, 10)
             if tab == 0 { transferHistory }
             else { notificationHistory }
         }
-        .navigationTitle("History")
         .searchable(text: $query, placement: .automatic)
     }
 
@@ -38,7 +42,7 @@ struct HistoryPane: View {
                         }
                         HStack {
                             Text(ByteCountFormatter.string(fromByteCount: Int64(item.size), countStyle: .file))
-                            Text(String(describing: item.status).capitalized)
+                            Text(item.status == .paused && !item.canResume ? "Paused on phone" : item.status.rawValue.capitalized)
                             Spacer()
                             if let url = item.fileURL, FileManager.default.fileExists(atPath: url.path) {
                                 Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
@@ -62,7 +66,7 @@ struct HistoryPane: View {
                             }
                         case .paused:
                             HStack {
-                                Button("Resume") { transfers.resume(item.id) }
+                                if item.canResume { Button("Resume") { transfers.resume(item.id) } }
                                 Button("Cancel") { transfers.cancel(item.id) }
                             }
                         case .queued, .offered, .awaitingAcceptance:
@@ -76,6 +80,7 @@ struct HistoryPane: View {
                     }
                     .padding(.vertical, 5)
                 }
+                .scrollContentBackground(.hidden)
             }
         }
     }
@@ -91,6 +96,9 @@ struct HistoryPane: View {
                 List(items) { item in
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
+                            if let data = item.icon, let icon = NSImage(data: data) {
+                                Image(nsImage: icon).resizable().frame(width: 18, height: 18)
+                            }
                             Text(item.app).font(.callout)
                             Spacer()
                             Text(item.date, style: .relative)
@@ -101,6 +109,7 @@ struct HistoryPane: View {
                     }
                     .padding(.vertical, 5)
                 }
+                .scrollContentBackground(.hidden)
                 Button("Clear Notification History", role: .destructive) { notices.clear() }.padding()
             }
         }

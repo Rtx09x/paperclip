@@ -3,6 +3,7 @@ import signal
 import subprocess
 import sys
 import urllib.parse
+from pathlib import Path
 
 check, java = sys.argv[1:]
 def timed_out(_signal, _frame):
@@ -10,7 +11,7 @@ def timed_out(_signal, _frame):
 
 signal.signal(signal.SIGALRM, timed_out)
 signal.alarm(60)
-server = subprocess.Popen([check + '/MacLinkCheck'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+server = subprocess.Popen([check + '/MacLinkCheck', check], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 def read_expected(expected):
     assert server.stdout.readline().strip() == expected, f"expected {expected}"
 def command(value):
@@ -53,10 +54,21 @@ try:
     peer('reconnect', current)
     read_expected('connected')
     read_expected('disconnected')
+    for mode in ('file-legacy', 'file-binary', 'empty-chunk', 'oversized-chunk', 'negative-offset', 'invalid-chunk-id'):
+        peer(mode, current)
+        read_expected('connected')
+        read_expected('disconnected')
+    expected_file = bytes((i * 17 + 9) % 256 for i in range(965 * 1024))
+    for received_file in ('kotlin-legacy.bin', 'kotlin-é.bin'):
+        assert (Path(check) / 'Received' / received_file).read_bytes() == expected_file
     command('ble')
     local_ble = dict(current, host='127.0.0.1', port=str(int(server.stdout.readline().strip())))
     peer('ble-overlong', local_ble)
     peer('ble-frames', local_ble)
+    peer('ble-payload', local_ble)
+    peer('ble-wrong-key', local_ble)
+    peer('ble-lan-hint', local_ble)
+    peer('ble-proximity', local_ble)
 finally:
     server.stdin.close()
     server.wait(timeout=5)

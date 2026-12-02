@@ -126,7 +126,7 @@ enum TransferDisk {
         guard process.terminationStatus == 0 else { throw CocoaError(.fileReadUnknown) }
     }
 
-    private static func safeName(_ original: String) -> String {
+    static func safeName(_ original: String) -> String {
         let prohibited = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/\\:"))
         let cleaned = original.unicodeScalars.map { prohibited.contains($0) ? "_" : String($0) }.joined()
         let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))

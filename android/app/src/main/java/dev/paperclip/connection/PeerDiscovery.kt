@@ -17,7 +17,7 @@ private const val SERVICE_TYPE = "_paperclip._tcp"
 internal class TrustedPeerDiscovery(
     private val manager: NsdManager,
     private val service: String,
-    private val changed: (List<Endpoint>) -> Unit,
+    private val changed: (List<Endpoint>, String?) -> Unit,
     private val failed: () -> Unit,
 ) : NsdManager.ServiceInfoCallback, AutoCloseable {
     private val endpoints = linkedMapOf<Network?, List<Endpoint>>()
@@ -40,12 +40,12 @@ internal class TrustedPeerDiscovery(
         val addresses = info.hostAddresses.mapNotNull { it.hostAddress }.map { Endpoint(it, info.port, network) }
         if (addresses.isEmpty()) return
         endpoints[network] = addresses
-        changed(endpoints.values.flatten().distinct())
+        changed(endpoints.values.flatten().distinct(), info.attributes["wake"]?.decodeToString())
     }
 
     override fun onServiceLost() {
         endpoints.clear()
-        changed(emptyList())
+        changed(emptyList(), null)
     }
 
     override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) = failed()

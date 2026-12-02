@@ -92,7 +92,7 @@ enum OpenMeteo {
             URLQueryItem(name: "current", value: "temperature_2m,weather_code")
         ])
         guard response.current.temperature.isFinite else { throw URLError(.cannotDecodeContentData) }
-        return "\(response.current.caption) · \(place.name)"
+        return response.current.caption
     }
 
     private static func fetch<Response: Decodable>(

@@ -7,6 +7,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.Cursor
 import android.database.MatrixCursor
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.ParcelFileDescriptor
@@ -21,29 +22,35 @@ import java.util.UUID
 
 internal class DeviceClipboard(private val app: Context) {
     fun sendCurrent(
-        context: Context, explicit: Boolean, protectSensitive: Boolean, send: (JSONObject) -> Boolean,
+        context: Context, explicit: Boolean, protectSensitive: Boolean, requested: Boolean = false, send: (JSONObject) -> Boolean,
     ): Boolean {
         val clip = runCatching { context.getSystemService(ClipboardManager::class.java)?.primaryClip }
             .getOrNull() ?: return false
         if (clip.itemCount == 0) return false
         val extras = clip.description.extras
         val sensitive = extras?.getBoolean(SENSITIVE) == true
-        if (!explicit && (extras?.getBoolean(ORIGIN) == true || sensitive && protectSensitive)) return false
+        if (!explicit && ((!requested && extras?.getBoolean(ORIGIN) == true) || sensitive && protectSensitive)) return false
         val item = clip.getItemAt(0)
-        val message = message("clipboard").put("explicit", explicit)
-        val text = item.text
-        if (text != null) {
-            if (text.isEmpty() || text.toString().toByteArray(Charsets.UTF_8).size > CLIPBOARD_TEXT_BYTES) return false
-            message.put("text", text.toString())
+        val uri = item.uri?.takeIf { it.scheme == "content" }
+        val isImage = uri != null && (clip.description.hasMimeType("image/*") ||
+            runCatching { context.contentResolver.getType(uri)?.startsWith("image/") == true }.getOrDefault(false))
+        val message = if (uri != null && isImage) {
+            prepareImage(context, uri) ?: return false
         } else {
-            val uri = item.uri ?: return false
-            if (uri.scheme != "content" || !clip.description.hasMimeType("image/*")) return false
-            val bytes = runCatching { readImage(context, uri) }.getOrNull() ?: return false
-            message.put("image", Base64.encodeToString(bytes, Base64.NO_WRAP))
-                .put("mime", imageType(bytes))
-        }
+            val text = item.text?.toString() ?: return false
+            if (text.isEmpty() || text.toByteArray(Charsets.UTF_8).size > CLIPBOARD_TEXT_BYTES) return false
+            message("clipboard").put("text", text)
+        }.put("explicit", explicit)
         if (sensitive) message.put("sensitive", true)
         return send(message)
+    }
+
+    fun prepareImage(context: Context, uri: Uri): JSONObject? {
+        if (uri.scheme != "content") return null
+        val bytes = runCatching { readImage(context, uri) }.getOrNull() ?: return null
+        return message("clipboard").put("explicit", true)
+            .put("image", Base64.encodeToString(bytes, Base64.NO_WRAP))
+            .put("mime", imageType(bytes))
     }
 
     fun receive(message: JSONObject, protectSensitive: Boolean): Boolean = runCatching {
@@ -75,7 +82,13 @@ internal class DeviceClipboard(private val app: Context) {
     }
 
     private fun readImage(context: Context, uri: Uri): ByteArray? {
-        val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+        val bytes = readSmallImage(context, uri)
+        if (bytes != null && imageType(bytes) != null) return bytes
+        return resizeImage(context, uri)
+    }
+
+    private fun readSmallImage(context: Context, uri: Uri): ByteArray? {
+        return context.contentResolver.openInputStream(uri)?.use { stream ->
             val output = java.io.ByteArrayOutputStream()
             val buffer = ByteArray(8192)
             while (true) {
@@ -85,8 +98,42 @@ internal class DeviceClipboard(private val app: Context) {
                 output.write(buffer, 0, count)
             }
             output.toByteArray()
-        } ?: return null
-        return bytes.takeIf { imageType(it) != null }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resizeImage(context: Context, uri: Uri): ByteArray? {
+        val resolver = context.contentResolver
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
+        if (options.outWidth <= 0 || options.outHeight <= 0) return null
+        val edge = maxOf(options.outWidth, options.outHeight)
+        var sample = 1
+        while (edge / sample > 2000) sample *= 2
+        options.inSampleSize = sample
+        options.inJustDecodeBounds = false
+        val original = resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) } ?: return null
+        try {
+            for (limit in listOf(1600, 1100, 720, 480)) {
+                val scale = minOf(1.0, limit.toDouble() / maxOf(original.width, original.height))
+                val image = if (scale == 1.0) original else Bitmap.createScaledBitmap(
+                    original, (original.width * scale).toInt().coerceAtLeast(1),
+                    (original.height * scale).toInt().coerceAtLeast(1), true,
+                )
+                try {
+                    val output = java.io.ByteArrayOutputStream()
+                    val format = if (image.hasAlpha()) Bitmap.CompressFormat.WEBP else Bitmap.CompressFormat.JPEG
+                    if (image.compress(format, 85, output) && output.size() <= MAX_IMAGE_BYTES) {
+                        return output.toByteArray()
+                    }
+                } finally {
+                    if (image !== original) image.recycle()
+                }
+            }
+            return null
+        } finally {
+            original.recycle()
+        }
     }
 
     private fun imageType(bytes: ByteArray): String? {

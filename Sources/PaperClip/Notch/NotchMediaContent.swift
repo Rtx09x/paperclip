@@ -1,151 +1,233 @@
+import AppKit
 import SwiftUI
 
 struct NotchMediaContent: View {
     let media: NotchMedia
     let updated: Date
+    let accent: Color
+    let animatePlayback: Bool
+    let showsOutput: Bool
+    let toggleOutput: () -> Void
     let perform: (String, Int64?, Int?) -> Void
     let openPlayer: () -> Void
-    @ViewState private var scrubbing = false
-    @ViewState private var seekPreview: Double = 0
-    @ViewState private var adjustingVolume = false
-    @ViewState private var volumePreview: Double = 0
+    var audioLevels: SystemAudioLevelMonitor? = nil
+    var showsArtwork = true
+    var focusSymbol: String? = nil
+    @ViewState private var seekPreview: Double?
+    @ViewState private var pendingSeek: Double?
+    @ViewState private var seekRequest = 0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(spacing: 9) {
             if media.canOpenPlayer {
                 Button(action: openPlayer) { metadata }
                     .buttonStyle(.plain)
-                    .help("Open \(media.source)")
+                    .help(([media.title, media.artist, media.album].filter { !$0.isEmpty } + ["Open \(media.source)"]).joined(separator: "\n"))
             } else {
                 metadata
             }
 
-            if let duration = media.duration, duration > 0 {
-                TimelineView(.periodic(from: .now, by: media.playing ? 1 : 60)) { context in
-                    let position = seconds(at: context.date, duration: duration)
-                    VStack(spacing: 1) {
-                        if media.actions.contains("seek") {
-                            Slider(value: Binding(
-                                get: { scrubbing ? seekPreview : position },
-                                set: { newValue in
-                                    seekPreview = newValue
-                                    if !scrubbing { perform("seek", Int64(newValue * 1000), nil) }
-                                }
-                            ), in: 0...Double(duration) / 1000) { editing in
-                                if editing { seekPreview = position }
-                                else { perform("seek", Int64(seekPreview * 1000), nil) }
-                                scrubbing = editing
-                            }
-                            .controlSize(.small)
-                            .tint(notchMint)
-                            .accessibilityLabel("Playback position")
-                        } else {
-                            NotchProgress(fraction: position * 1000 / Double(duration), color: notchMint, height: 3)
-                        }
-                        HStack {
-                            Text(notchTime(scrubbing ? seekPreview : position))
-                            Spacer()
-                            Text("−" + notchTime(max(0, Double(duration) / 1000 - (scrubbing ? seekPreview : position))))
-                        }
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
-                        .foregroundStyle(notchSecondary)
-                    }
-                }
+            if media.playbackStateKnown, let duration = media.duration, duration > 0 {
+                seekBar(duration)
             }
 
-            HStack(spacing: 12) {
-                if let shuffle = media.shuffle {
-                    toggle("shuffle", symbol: "shuffle", label: "Shuffle", active: shuffle)
+            playbackControls
+                .padding(.top, 10)
+
+            if showsOutput {
+                outputRow
+                    .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: NotchDesign.contentWidth, maxHeight: .infinity, alignment: .top)
+        .onChange(of: media.position) { _, position in
+            if let pendingSeek, let position, let duration = media.duration, duration > 0,
+               abs(Double(position) - pendingSeek * Double(duration)) < 1_500 {
+                self.pendingSeek = nil
+            }
+        }
+        .onChange(of: media.title + media.source) { _, _ in
+            pendingSeek = nil
+            seekPreview = nil
+        }
+        .task(id: seekRequest) {
+            guard pendingSeek != nil else { return }
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { pendingSeek = nil }
+        }
+    }
+
+    private func seekBar(_ duration: Int64) -> some View {
+        TimelineView(.periodic(from: .now, by: media.playing ? 1 : 60)) { context in
+            let total = Double(duration) / 1_000
+            let elapsed = media.playing ? max(0, context.date.timeIntervalSince(media.sampledAt ?? updated)) : 0
+            let position = min(total, Double(max(0, media.position ?? 0)) / 1_000 + elapsed)
+            let shown = (seekPreview ?? pendingSeek).map { $0 * total } ?? position
+            HStack(spacing: 8) {
+                Text(notchTime(shown)).frame(minWidth: 29, alignment: .leading)
+                NotchScrubTrack(fraction: pendingSeek ?? position / total, label: "Playback position", value: notchTime(shown),
+                                enabled: media.actions.contains("seek"), increment: min(1, 5 / total),
+                                emphasizesDrag: true,
+                                onPreview: { seekPreview = $0 }) {
+                    pendingSeek = $0
+                    seekRequest &+= 1
+                    perform("seek", Int64(($0 * Double(duration)).rounded()), nil)
                 }
-                if let mode = media.repeatMode {
-                    toggle("repeat", symbol: mode == "one" ? "repeat.1" : "repeat",
-                           label: "Repeat", active: mode != "off")
-                }
-                Spacer(minLength: 0)
-                transport("previous", symbol: "backward.fill", label: "Previous Track")
-                    .keyboardShortcut(.leftArrow, modifiers: [])
-                let playback = media.actions.contains("toggle") ? "toggle" : media.playing ? "pause" : "play"
-                Button {
-                    perform(playback, nil, nil)
-                } label: {
-                    Image(systemName: media.playing ? "pause.fill" : "play.fill")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 36, height: 32)
-                        .notchGlass(shape: Capsule())
+                Text("−" + notchTime(max(0, total - shown))).frame(minWidth: 34, alignment: .trailing)
+            }
+            .font(.system(size: 10, weight: .medium).monospacedDigit())
+            .foregroundStyle(NotchPalette.secondary)
+        }
+    }
+
+    private var playbackControls: some View {
+        let playback = media.actions.contains("toggle") ? "toggle" : media.playing ? "pause" : "play"
+        return HStack(spacing: 24) {
+            transport("previous", symbol: "backward.fill", label: "Previous Track")
+                .keyboardShortcut(.leftArrow, modifiers: [])
+            transport(playback, symbol: media.playbackStateKnown ? (media.playing ? "pause.fill" : "play.fill") : "playpause.fill",
+                      label: media.playbackStateKnown ? (media.playing ? "Pause" : "Play") : "Play or Pause", prominent: true)
+                .keyboardShortcut(.space, modifiers: [])
+            transport("next", symbol: "forward.fill", label: "Next Track")
+                .keyboardShortcut(.rightArrow, modifiers: [])
+        }
+        .frame(maxWidth: .infinity)
+        .overlay(alignment: .trailing) {
+            if media.output != nil || media.volume != nil {
+                Button(action: toggleOutput) {
+                    Image(systemName: media.outputSymbol)
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(showsOutput ? .white : NotchPalette.secondary)
+                        .frame(width: 39, height: 37)
+                        .background(showsOutput ? NotchPalette.selected : .clear, in: RoundedRectangle(cornerRadius: 12))
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(media.playing ? "Pause" : "Play")
-                .keyboardShortcut(.space, modifiers: [])
-                .disabled(!media.actions.contains(playback))
-                transport("next", symbol: "forward.fill", label: "Next Track")
-                    .keyboardShortcut(.rightArrow, modifiers: [])
-                Spacer(minLength: 0)
-                if let favorite = media.favorite {
-                    toggle("favorite", symbol: favorite ? "heart.fill" : "heart", label: "Favorite", active: favorite)
-                }
+                .accessibilityLabel(showsOutput ? "Hide audio output" : "Show audio output")
+                .help(media.output ?? "Audio output")
             }
-
-            if let volume = media.volume, media.actions.contains("volume") {
-                Slider(value: Binding(
-                    get: { adjustingVolume ? volumePreview : volume },
-                    set: { newValue in
-                        volumePreview = newValue
-                        if !adjustingVolume { perform("volume", nil, Int((newValue * 100).rounded())) }
+        }
+        .overlay(alignment: .leading) {
+            if media.shuffle != nil || media.repeatMode != nil || media.favorite != nil {
+                Menu {
+                    if let shuffle = media.shuffle {
+                        Button(shuffle ? "Turn Shuffle Off" : "Turn Shuffle On") { perform("shuffle", nil, nil) }
                     }
-                ), in: 0...1) {
-                    Label(media.output ?? "Player volume", systemImage: "speaker.wave.2")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(notchSecondary).lineLimit(1)
-                } onEditingChanged: { editing in
-                    if editing { volumePreview = volume }
-                    else { perform("volume", nil, Int((volumePreview * 100).rounded())) }
-                    adjustingVolume = editing
+                    if let mode = media.repeatMode {
+                        Button(mode == "off" ? "Turn Repeat On" : "Change Repeat Mode") { perform("repeat", nil, nil) }
+                    }
+                    if let favorite = media.favorite {
+                        Button(favorite ? "Remove Favorite" : "Add Favorite") { perform("favorite", nil, nil) }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(NotchPalette.secondary)
+                        .frame(width: 35, height: 35)
                 }
-                .controlSize(.mini)
-                .tint(notchMint)
-            } else if let output = media.output {
-                Label(output, systemImage: "speaker.wave.2")
-                    .font(.system(size: 10, weight: .medium)).foregroundStyle(notchSecondary)
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .accessibilityLabel("Playback options")
             }
         }
     }
 
-    private var metadata: some View {
-        HStack(spacing: 13) {
-            NotchArtwork(data: media.artwork, playing: media.playing, size: 42)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(media.title.isEmpty ? media.source : media.title)
-                    .font(.system(size: 14, weight: .semibold)).lineLimit(1)
-                if !media.artist.isEmpty {
-                    Text(media.artist).font(.system(size: 11)).foregroundStyle(notchSecondary).lineLimit(1)
-                } else {
-                    Text(media.source).font(.system(size: 11)).foregroundStyle(notchSecondary).lineLimit(1)
+    private var outputRow: some View {
+        HStack(spacing: 11) {
+            if let volume = media.volume, media.actions.contains("volume") {
+                Image(systemName: "speaker.fill").accessibilityHidden(true)
+                NotchScrubTrack(fraction: volume, label: "Volume for \(media.output ?? media.source)",
+                                value: volume.formatted(.percent.precision(.fractionLength(0))),
+                                enabled: true, continuous: true, emphasizesDrag: true) {
+                    perform("volume", nil, Int(($0 * 100).rounded()))
                 }
-            }
-            Spacer(minLength: 0)
-            if media.canOpenPlayer {
-                Image(systemName: "arrow.up.right")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(notchSecondary)
+                Image(systemName: "speaker.wave.3.fill").accessibilityHidden(true)
+            } else if let output = media.output {
+                Label("\(output) · Fixed volume", systemImage: "speaker.fill").lineLimit(1)
             }
         }
+        .font(.system(size: 11, weight: .medium))
+        .foregroundStyle(NotchPalette.secondary)
+        .padding(.horizontal, 10)
+        .frame(maxWidth: .infinity)
+        .frame(height: 23)
+    }
+
+    private var metadata: some View {
+        HStack(spacing: 12) {
+            Group {
+                if showsArtwork {
+                    NotchArtwork(data: media.artwork, playing: !media.playbackStateKnown || media.playing,
+                                 size: 36, sourceBundleIdentifier: media.sourceBundleIdentifier)
+                } else {
+                    Color.clear.frame(width: 36, height: 36)
+                }
+            }
+            .frame(width: 48)
+            VStack(alignment: .leading, spacing: 3) {
+                NotchMarqueeText(text: media.title.isEmpty ? media.source : media.title,
+                                 animates: animatePlayback)
+                HStack(spacing: 5) {
+                    if !media.title.isEmpty, let bundleID = media.sourceBundleIdentifier {
+                        NotchSourceIcon(bundleID: bundleID)
+                    }
+                    Text(media.artist.isEmpty ? (media.title.isEmpty ? "Mac playback" : media.source) : media.artist)
+                        .font(.system(size: 11, weight: .medium)).foregroundStyle(NotchPalette.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 5)
+            if media.isPhone {
+                Image(systemName: "iphone")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(NotchPalette.secondary)
+                    .frame(width: 24)
+                    .accessibilityLabel("Playing on phone")
+                    .help("Phone playback")
+            } else {
+                NotchMediaIndicator(focusSymbol: focusSymbol, playing: media.playbackStateKnown && media.playing,
+                                    reducedMotion: !animatePlayback, tint: accent, audioLevels: audioLevels)
+            }
+        }
+        .frame(height: 43)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
     }
 
-    private func seconds(at date: Date, duration: Int64) -> Double {
-        let elapsed = media.playing ? max(0, date.timeIntervalSince(media.sampledAt ?? updated)) : 0
-        return min(Double(duration) / 1000, Double(max(0, media.position ?? 0)) / 1000 + elapsed)
+    private func transport(_ action: String, symbol: String, label: String, prominent: Bool = false) -> some View {
+        Button {
+            perform(action, nil, nil)
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: prominent ? 26 : 19, weight: .medium))
+                .foregroundStyle(.white.opacity(prominent ? 1 : 0.78))
+                .frame(width: 42, height: 42)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .help(label)
+        .disabled(!media.actions.contains(action))
     }
 
-    private func transport(_ action: String, symbol: String, label: String) -> some View {
-        NotchIconButton(symbol, label: label) { perform(action, nil, nil) }
-            .disabled(!media.actions.contains(action))
-    }
+}
 
-    private func toggle(_ action: String, symbol: String, label: String, active: Bool) -> some View {
-        NotchIconButton(symbol, label: label) { perform(action, nil, nil) }
-            .foregroundStyle(active ? notchMint : notchSecondary)
-            .accessibilityValue(active ? "On" : "Off")
+private struct NotchSourceIcon: View {
+    let bundleID: String
+    @ViewState private var icon: NSImage?
+
+    var body: some View {
+        Group {
+            if let icon {
+                Image(nsImage: icon).resizable().scaledToFit().frame(width: 13, height: 13)
+            }
+        }
+        .frame(width: 13, height: 13)
+        .accessibilityHidden(true)
+        .task(id: bundleID) {
+            icon = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+                .map { NSWorkspace.shared.icon(forFile: $0.path) }
+        }
     }
 }

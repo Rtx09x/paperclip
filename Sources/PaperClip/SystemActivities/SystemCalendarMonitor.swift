@@ -1,33 +1,36 @@
 import AppKit
 import EventKit
 import Foundation
+import OSLog
 
 @MainActor
 final class SystemCalendarMonitor {
     var onChange: ((SystemCalendarState) -> Void)?
     var onReminder: ((SystemCalendarReminder) -> Void)?
-
-    private struct ReminderKey: Hashable {
-        let id: String
-        let date: Date
-        let kind: SystemCalendarReminder.Kind
-    }
+    var onLocationAccessChanged: ((SystemCalendarLocationAccess) -> Void)?
 
     private var store: EKEventStore?
+    private var accessRequest: Task<Void, Never>?
+    private let logger = Logger(subsystem: "dev.paperclip.companion", category: "CalendarAccess")
+    private var lastAuthorization: EKAuthorizationStatus?
     private var observers: [NSObjectProtocol] = []
-    private var timer: Timer?
-    private var remindersEnabled = false
-    private var nextReminderCheck = Date()
-    private var delivered = Set<ReminderKey>()
-    private var selectedCalendarIDs: Set<String>?
+    private let alerts = SystemCalendarAlerts()
+    private var alertOptions = SystemCalendarAlertOptions()
+    private var sleeping = false
+    private var selectedCalendarIDs = UserDefaults.standard.stringArray(forKey: "selectedCalendarIDs").map(Set.init)
     private var selectedDay = Calendar.autoupdatingCurrent.startOfDay(for: Date())
+
+    init() {
+        alerts.onReminder = { [weak self] in self?.onReminder?($0) }
+        alerts.onLocationAccessChanged = { [weak self] in self?.onLocationAccessChanged?($0) }
+        alerts.onRefreshNeeded = { [weak self] in self?.refreshAlerts() }
+    }
 
     func start() {
         guard store == nil else { return }
 
         let store = EKEventStore()
         self.store = store
-        nextReminderCheck = Date()
         let center = NotificationCenter.default
         observers = [
             center.addObserver(forName: .EKEventStoreChanged, object: store, queue: .main) { [weak self] _ in
@@ -38,6 +41,12 @@ final class SystemCalendarMonitor {
             },
             center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.refresh() }
+            },
+            center.addObserver(forName: .NSSystemClockDidChange, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.clockChanged() }
+            },
+            center.addObserver(forName: .NSSystemTimeZoneDidChange, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.clockChanged() }
             }
         ]
         refresh()
@@ -46,24 +55,38 @@ final class SystemCalendarMonitor {
     func stop() {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers.removeAll()
-        timer?.invalidate()
-        timer = nil
         store = nil
+        alerts.stop()
+        sleeping = false
         refresh()
     }
 
     deinit {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
-        timer?.invalidate()
     }
 
     func requestAccess() async {
+        if let accessRequest {
+            await accessRequest.value
+            return
+        }
         guard let store, access(for: store) == .notDetermined,
               Bundle.main.object(forInfoDictionaryKey: "NSCalendarsFullAccessUsageDescription") is String else {
             refresh()
             return
         }
-        _ = try? await store.requestFullAccessToEvents()
+        logger.notice("Explicit calendar access request; prior status: \(EKEventStore.authorizationStatus(for: .event).rawValue)")
+        let request = Task { [logger] in
+            do {
+                let granted = try await store.requestFullAccessToEvents()
+                logger.notice("Calendar access completed: \(granted); status: \(EKEventStore.authorizationStatus(for: .event).rawValue)")
+            } catch {
+                logger.error("Calendar access failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        accessRequest = request
+        await request.value
+        accessRequest = nil
         refresh()
     }
 
@@ -71,24 +94,37 @@ final class SystemCalendarMonitor {
         let day = Calendar.autoupdatingCurrent.startOfDay(for: date)
         guard day != selectedDay else { return }
         selectedDay = day
-        refresh()
+        refresh(refreshReminders: false)
     }
 
     func selectCalendars(_ ids: Set<String>?) {
         guard ids != selectedCalendarIDs else { return }
         selectedCalendarIDs = ids
+        UserDefaults.standard.set(ids.map { Array($0).sorted() }, forKey: "selectedCalendarIDs")
         refresh()
     }
 
-    func setRemindersEnabled(_ enabled: Bool) {
-        guard enabled != remindersEnabled else { return }
-        remindersEnabled = enabled
-        nextReminderCheck = Date()
-        delivered.removeAll()
+    func setAlertOptions(_ options: SystemCalendarAlertOptions) {
+        guard options != alertOptions else { return }
+        alertOptions = options
+        alerts.resetCheckTime()
+        refreshAlerts()
+    }
+
+    func setSleeping(_ sleeping: Bool) {
+        guard sleeping != self.sleeping else { return }
+        self.sleeping = sleeping
+        if sleeping { alerts.suspend() } else { refresh() }
+    }
+
+    func requestLocationAccess() { alerts.requestLocationAccess() }
+
+    private func clockChanged() {
+        alerts.resetCheckTime()
         refresh()
     }
 
-    func refresh() {
+    func refresh(refreshReminders: Bool = true) {
         let access = access(for: store)
         var state = SystemCalendarState(
             selectedDay: selectedDay,
@@ -96,8 +132,7 @@ final class SystemCalendarMonitor {
             selectedCalendarIDs: selectedCalendarIDs
         )
         guard let store, access == .authorized else {
-            timer?.invalidate()
-            timer = nil
+            alerts.stop()
             onChange?(state)
             return
         }
@@ -118,21 +153,31 @@ final class SystemCalendarMonitor {
                 .sorted { $0.startDate < $1.startDate }
                 .map(makeEvent)
             for event in monthEvents {
+                let tint = colorValue(event.calendar)
                 var dayStart = max(month.start, calendar.startOfDay(for: event.startDate))
                 while dayStart < month.end, let end = calendar.date(byAdding: .day, value: 1, to: dayStart),
                       overlaps(event, start: dayStart, end: end) {
                     state.daysWithEvents.insert(dayStart)
+                    if let tint, state.eventColorsByDay[dayStart, default: []].count < 3,
+                       !state.eventColorsByDay[dayStart, default: []].contains(tint) {
+                        state.eventColorsByDay[dayStart, default: []].append(tint)
+                    }
                     dayStart = end
                 }
             }
         }
         onChange?(state)
-        scheduleReminders(store, calendars: selectedCalendars)
+        if refreshReminders { refreshAlerts(store, calendars: selectedCalendars) }
     }
 
     private func access(for store: EKEventStore?) -> SystemCalendarAccess {
         guard store != nil else { return .disabled }
-        switch EKEventStore.authorizationStatus(for: .event) {
+        let status = EKEventStore.authorizationStatus(for: .event)
+        if status != lastAuthorization {
+            logger.notice("Calendar authorization changed: \(self.lastAuthorization?.rawValue ?? -1) -> \(status.rawValue); pid: \(ProcessInfo.processInfo.processIdentifier)")
+            lastAuthorization = status
+        }
+        switch status {
         case .fullAccess: return .authorized
         case .notDetermined, .writeOnly: return .notDetermined
         case .denied, .restricted: return .denied
@@ -163,7 +208,8 @@ final class SystemCalendarMonitor {
             isAllDay: event.isAllDay,
             location: event.location,
             calendarTitle: event.calendar.title,
-            color: colorValue(event.calendar)
+            color: colorValue(event.calendar),
+            isBirthday: event.calendar.type == .birthday
         )
     }
 
@@ -176,42 +222,24 @@ final class SystemCalendarMonitor {
         return r << 16 | g << 8 | b
     }
 
-    private func scheduleReminders(_ store: EKEventStore, calendars: [EKCalendar]) {
-        timer?.invalidate()
-        timer = nil
-        guard remindersEnabled, !calendars.isEmpty else { return }
+    private func refreshAlerts() {
+        guard let store, alertOptions.isEnabled, !sleeping, access(for: store) == .authorized else {
+            if !sleeping { alerts.stop() }
+            return
+        }
+        let calendars = store.calendars(for: .event).filter { selectedCalendarIDs?.contains($0.calendarIdentifier) ?? true }
+        refreshAlerts(store, calendars: calendars)
+    }
 
+    private func refreshAlerts(_ store: EKEventStore, calendars: [EKCalendar]) {
+        guard !sleeping else { return }
+        guard alertOptions.isEnabled, !calendars.isEmpty else {
+            alerts.stop()
+            return
+        }
         let now = Date()
-        let start = max(nextReminderCheck, now.addingTimeInterval(-15 * 60))
-        nextReminderCheck = now
-        delivered = delivered.filter { $0.date >= start }
-        var next = now.addingTimeInterval(60 * 60)
-        let events = listEvents(store, start: start, end: now.addingTimeInterval(14 * 24 * 60 * 60), calendars: calendars)
-        var reminders: [SystemCalendarReminder] = []
-        for event in events {
-            let snapshot = makeEvent(event)
-            if !event.isAllDay {
-                reminders.append(SystemCalendarReminder(event: snapshot, scheduledAt: event.startDate, kind: .eventStart))
-            }
-            for alarm in event.alarms ?? [] where alarm.structuredLocation == nil {
-                let date = alarm.absoluteDate ?? event.startDate.addingTimeInterval(alarm.relativeOffset)
-                reminders.append(SystemCalendarReminder(event: snapshot, scheduledAt: date, kind: .calendarAlarm))
-            }
-        }
-        for reminder in reminders.sorted(by: { $0.scheduledAt < $1.scheduledAt }) where reminder.scheduledAt >= start {
-            if reminder.scheduledAt > now {
-                next = min(next, reminder.scheduledAt)
-            } else {
-                let key = ReminderKey(id: reminder.event.id, date: reminder.scheduledAt, kind: reminder.kind)
-                if delivered.insert(key).inserted { onReminder?(reminder) }
-            }
-        }
-
-        let timer = Timer(fire: next, interval: 0, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh() }
-        }
-        timer.tolerance = 1
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
+        let events = listEvents(store, start: now.addingTimeInterval(-15 * 60),
+                                end: now.addingTimeInterval(14 * 24 * 3600), calendars: calendars)
+        alerts.refresh(events: events, options: alertOptions, now: now, snapshot: makeEvent)
     }
 }

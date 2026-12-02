@@ -30,6 +30,23 @@ enum LinkIdentity {
         return name
     }
 
+    static func shouldRequestAccess(for error: Error) -> Bool {
+        guard let failure = error as? KeychainError,
+              [errSecInteractionNotAllowed, errSecAuthFailed].contains(failure.status) else { return false }
+        var code: SecCode?
+        var executable: SecStaticCode?
+        var info: CFDictionary?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+              SecCodeCopyStaticCode(code, [], &executable) == errSecSuccess, let executable,
+              SecCodeCopySigningInformation(executable, [], &info) == errSecSuccess,
+              let hash = (info as? [String: Any])?[kSecCodeInfoUnique as String] as? Data else { return false }
+        let build = hash.base64EncodedString()
+        let key = "PaperClip.LastPairingAuthorizationBuild"
+        guard UserDefaults.standard.string(forKey: key) != build else { return false }
+        UserDefaults.standard.set(build, forKey: key)
+        return true
+    }
+
     static func computerName() -> String {
         let name = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
         return name.flatMap { $0.isEmpty ? nil : String($0.prefix(128)) } ?? "Mac"
@@ -77,6 +94,10 @@ enum LinkIdentity {
 
     // Select the LAN interface directly so a VPN or an offline hotspot can still pair.
     static func localAddress(on path: NWPath?) -> String? {
+        localAddresses(on: path)?.first
+    }
+
+    static func localAddresses(on path: NWPath?) -> [String]? {
         let wifiName = CWWiFiClient.shared().interface()?.interfaceName
         let interfaces = path?.availableInterfaces ?? []
         let lanNames = Set(interfaces.filter { $0.type == .wifi || $0.type == .wiredEthernet }.map(\.name))
@@ -105,6 +126,6 @@ enum LinkIdentity {
             let rank = name == wifiName ? 0 : lanNames.contains(name) ? 2 : 4
             addresses.append((rank + (family == AF_INET ? 0 : 1), endpoint))
         }
-        return addresses.min { $0.priority < $1.priority }?.address
+        return addresses.sorted { $0.priority < $1.priority }.map(\.address)
     }
 }

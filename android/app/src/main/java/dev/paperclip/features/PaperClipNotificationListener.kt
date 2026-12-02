@@ -36,17 +36,21 @@ class PaperClipNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
+        onAppCall?.invoke(sbn)
         onCallPosted?.invoke(sbn)
         onPosted?.invoke(sbn)
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
+        onAppCallRemoved?.invoke(sbn.key)
         onRemoved?.invoke(sbn.key)
     }
 
     companion object {
         internal var current: PaperClipNotificationListener? = null
         internal var connectionChanged: (() -> Unit)? = null
+        internal var onAppCall: ((StatusBarNotification) -> Unit)? = null
+        internal var onAppCallRemoved: ((String) -> Unit)? = null
         internal var onCallPosted: ((StatusBarNotification) -> Unit)? = null
         internal var onPosted: ((StatusBarNotification) -> Unit)? = null
         internal var onRemoved: ((String) -> Unit)? = null
@@ -55,7 +59,7 @@ class PaperClipNotificationListener : NotificationListenerService() {
     }
 }
 
-internal class NotificationMirror(private val context: Context, private val send: (JSONObject) -> Boolean) {
+internal class NotificationMirror(private val context: Context, private val send: (JSONObject) -> Boolean, private val callHandled: (String) -> Boolean) {
     private var filter: ((String) -> Boolean)? = null
     private val advertised = mutableMapOf<String, Int>()
 
@@ -117,7 +121,7 @@ internal class NotificationMirror(private val context: Context, private val send
     }
 
     private fun eligible(item: StatusBarNotification): Boolean {
-        if (item.packageName == context.packageName || filter?.invoke(item.packageName) != true) return false
+        if (callHandled(item.key) || item.packageName == context.packageName || filter?.invoke(item.packageName) != true) return false
         val value = item.notification
         return value.visibility != Notification.VISIBILITY_SECRET &&
             value.flags and Notification.FLAG_GROUP_SUMMARY == 0 &&
@@ -147,7 +151,7 @@ internal class NotificationMirror(private val context: Context, private val send
             .put("time", item.postTime)
         val signature = packet.toString().hashCode()
         if (advertised[item.key] == signature) return
-        icon(value)?.let { packet.put("icon", it) }
+        icon(value, item.packageName)?.let { packet.put("icon", it) }
         if (send(packet)) advertised[item.key] = signature
     }
 
@@ -167,8 +171,9 @@ internal class NotificationMirror(private val context: Context, private val send
         return null
     }
 
-    private fun icon(notification: Notification): String? = runCatching {
-        val drawable = notification.smallIcon?.loadDrawable(context) ?: return null
+    private fun icon(notification: Notification, pkg: String): String? = runCatching {
+        val drawable = runCatching { context.packageManager.getApplicationIcon(pkg) }.getOrNull()
+            ?: notification.smallIcon?.loadDrawable(context) ?: return null
         val bitmap = Bitmap.createBitmap(48, 48, Bitmap.Config.ARGB_8888)
         try {
             drawable.setBounds(0, 0, bitmap.width, bitmap.height)

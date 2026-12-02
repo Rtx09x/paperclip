@@ -8,17 +8,61 @@ struct SystemPowerState: Equatable, Sendable {
 }
 
 struct SystemAudioState: Equatable, Sendable {
-    let outputName: String
+    let output: SystemAudioOutput
     let volume: Double?
     let muted: Bool?
     let canSetVolume: Bool
+
+    var outputName: String { output.name }
+}
+
+struct SystemAudioOutput: Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+        case builtIn, headphoneJack, bluetooth, airPlay, display, usb, other
+
+        var detail: String? {
+            switch self {
+            case .builtIn, .other: return nil
+            case .headphoneJack: return "Headphone jack"
+            case .bluetooth: return "Bluetooth"
+            case .airPlay: return "AirPlay"
+            case .display: return "Display audio"
+            case .usb: return "USB"
+            }
+        }
+    }
+
+    let deviceUID: String
+    let dataSource: UInt32?
+    let name: String
+    let kind: Kind
+    var isHeadphones = false
+
+    var symbol: String {
+        if kind == .bluetooth {
+            let modelName = name.lowercased().replacingOccurrences(of: " ", with: "")
+            if modelName.contains("airpodsmax") { return "airpodsmax" }
+            if modelName.contains("airpodspro") { return "airpodspro" }
+            if modelName.contains("airpods") { return "airpods" }
+        }
+        if isHeadphones || kind == .headphoneJack { return "headphones" }
+        switch kind {
+        case .airPlay: return "airplay.audio"
+        case .display: return "display"
+        case .usb: return "cable.connector"
+        default: return "speaker.wave.2"
+        }
+    }
 }
 
 struct SystemMediaState: Equatable, Sendable {
     let title: String
     let artist: String
+    var album = ""
     let source: String
+    var sourceBundleIdentifier: String? = nil
     let playing: Bool
+    var playbackStateKnown = true
     var position: Int64?
     let duration: Int64?
     var actions: [String]
@@ -71,6 +115,7 @@ struct SystemCalendarEvent: Identifiable, Equatable, Sendable {
     let location: String?
     let calendarTitle: String
     let color: UInt32?
+    var isBirthday = false
 }
 
 struct SystemCalendarState: Equatable, Sendable {
@@ -78,23 +123,35 @@ struct SystemCalendarState: Equatable, Sendable {
     var events: [SystemCalendarEvent] = []
     var access: SystemCalendarAccess = .disabled
     var daysWithEvents: Set<Date> = []
+    var eventColorsByDay: [Date: [UInt32]] = [:]
     var calendars: [SystemCalendarInfo] = []
     var selectedCalendarIDs: Set<String>?
 }
 
 struct SystemCalendarReminder: Equatable, Sendable {
     enum Kind: String, Sendable {
-        case calendarAlarm, eventStart
+        case calendarAlarm, eventStart, upcoming, timeToLeave
     }
 
     let event: SystemCalendarEvent
     let scheduledAt: Date
     let kind: Kind
+    var travelMinutes: Int? = nil
 }
 
 struct SystemHUD: Identifiable, Equatable, Sendable {
     enum Kind: String, Sendable {
-        case charging, battery, lowPowerMode, volume, audioOutput, brightness
+        case powerConnected, powerDisconnected, charging, battery, lowPowerMode
+        case volume, audioOutput, brightness, capsLockOn, capsLockOff
+        case screenLocked, screenUnlocked
+        case focus
+
+        var isPowerFeedback: Bool {
+            switch self {
+            case .powerConnected, .powerDisconnected, .charging, .battery, .lowPowerMode: return true
+            default: return false
+            }
+        }
     }
 
     var id: Kind { kind }
@@ -103,4 +160,5 @@ struct SystemHUD: Identifiable, Equatable, Sendable {
     let title: String
     let detail: String?
     let fraction: Double?
+    var symbol: String? = nil
 }

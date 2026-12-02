@@ -1,12 +1,10 @@
 <resources>
-    <style name="Theme.PaperClip" parent="android:style/Theme.Material.Light.NoActionBar">
-        <item name="android:fontFamily">sans</item>
-        <item name="android:colorAccent">@color/companion_accent</item>
+    <style name="Theme.PaperClip" parent="Theme.Material3Expressive.Light.NoActionBar">
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowLightNavigationBar">true</item>
-        <item name="android:statusBarColor">@color/companion_canvas</item>
-        <item name="android:navigationBarColor">@color/companion_canvas</item>
-        <item name="android:windowBackground">@color/companion_canvas</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowBackground">?attr/colorSurface</item>
         <item name="android:windowSoftInputMode">adjustResize</item>
     </style>
     <style name="Theme.PaperClip.ProcessText" parent="android:style/Theme.Material.NoActionBar">

@@ -1,34 +1,47 @@
-# PaperClip
+<p align="center"><img src="Packaging/Tide.svg" width="96" alt="PaperClip app icon"></p>
 
-PaperClip connects a Mac and an Android phone on the local network. The Mac companion lives in the notch, and Android can receive work in the background and send from system Share.
+<h1 align="center">PaperClip</h1>
+<p align="center">A home for music and calendar in your MacBook notch.<br>Pair an Android phone to pass files, links, and clipboard items between screens.</p>
 
-## Build
+**Start on the Mac.** Hover over the notch to see what’s playing, check your calendar, or start a timer. Swipe down with two fingers to change pages and swipe up to close. The Mac app works on its own. Pairing adds shortcuts like ringing your phone and taking a photo directly to the Mac clipboard.
 
-- **macOS 14+**. With Apple Command Line Tools or Xcode selected, run `./scripts/build-mac.sh`. Launch `dist/PaperClip.app`. This is an ad-hoc signed local build.
-- **Android 9+**. With JDK 17+ and the Android SDK configured, run `./android/gradlew -p android :app:assembleDebug`. Install `android/app/build/outputs/apk/debug/app-debug.apk` on a test phone. The project uses SDK 35 and the checked-in Gradle wrapper.
+## Across devices
 
-Run `./android/gradlew -p android :app:lintDebug` for the Android static checks. The [host link check](scripts/verify-link.sh) uses JDK 17+, `kotlinc`, Python 3, and macOS Command Line Tools to exercise the real Swift and Kotlin framing implementations. The harness uses temporary pairing data.
+| When you want to… | On your device |
+| --- | --- |
+| Send a file to Android | Drag it from Finder onto the notch. Transfers use Wi-Fi and can queue while the phone is offline. |
+| Send a file to the Mac | Use Android’s Share menu and choose **Send to Mac**. |
+| Paste an Android image on the Mac | Share the image to **Copy to Mac**, then paste it on the Mac. |
+| Open a link on the other screen | Drop a link onto the Mac notch, or select a link in a supported Android app and choose **Open on Mac**. |
+| See who’s calling | Enable call controls and notification access on Android. The notch shows the actions the phone offers. Call audio stays on the phone. |
 
-## Use it
+Bluetooth can carry supported smaller actions, including clipboard sharing, music controls, ringing, and compressed photos. Use Wi-Fi for ordinary file transfers.
 
-1. Open PaperClip on both devices while they are on the same Wi-Fi. Scan the QR in Mac Devices, or paste the complete pairing address into Android. Grant connection and feature permissions on the devices where you want them.
-2. On Android, share a file to **Send to Mac**. On Mac, drag a file to the notch or choose **Send to Phone with PaperClip** from Finder’s Services. New configurations accept a paired device’s files automatically. Each device can switch to asking first.
-3. Hover over the Mac notch to open it. Move two fingers down to advance, or up to collapse. The phone page shows battery on the right, and the Ring phone action becomes Stop ringing while it is active. Use right-click for Settings, History, and Quit. When another notch utility is installed, run one at a time so they do not compete for pointer events.
-4. Turn on Wi-Fi-only features such as clipboard, notification mirroring, or media in Settings. Android Automatic clipboard mode works while Android grants the focused PaperClip window access to the clipboard. In Android apps that expose text-selection actions, select an HTTP(S) link and choose **Open on Mac**. Bluetooth can be enabled separately on both sides for supported small actions when Wi-Fi is unavailable.
+## First use
 
-Receive files go to Downloads/PaperClip by default where the platform allows it. A selected receive folder can contain a `Send` subfolder for automatic outgoing copies. Android requires an explicitly selected folder to watch the outbox. The source files stay in place.
+1. Open PaperClip on the Mac. Choose **Start** in the notch and grant access for the features you want. Right-click the notch any time to reopen Settings.
+2. To connect Android, put both devices on the same Wi-Fi. Choose **Pair a Phone** on the Mac and scan its QR code from PaperClip on Android. You can also enter the full pairing address.
+3. Open **Settings → Help → Quick Guide** on Android for shortcuts. For **Control–Command–V** to fetch clipboard content from an unlocked Android 13+ phone, follow the guide’s clipboard, direct-opening, and Mac Accessibility setup.
 
-The Mac Notch settings include an opt-in replacement for the macOS sound and brightness overlays. macOS Accessibility approval is needed before PaperClip can handle supported keys. A device or key that PaperClip cannot handle retains the native overlay. A locally rebuilt app may also ask you to authorize access to its existing pairing in Keychain.
+## Build locally
 
-Calendar can show optional weather from a city you select. It sends the city search and coordinates to Open-Meteo only when you enable and use the feature.
+PaperClip runs on **macOS 14+** and **Android 9+**. Build the Mac app on macOS 15+ with Apple Command Line Tools or Xcode selected. For Android, configure JDK 17+ and Android SDK 35. Run these commands from the repository root.
 
-## Current validation
+~~~sh
+# Mac
+./scripts/build-mac.sh
+open dist/PaperClip.app
 
-- Swift and Kotlin successfully interoperated for pairing, ping, saved trust, and reconnect. Host checks also exercised rejected pairing attempts, malformed records, and bounded BLE framing.
-- The Android emulator installed and ran the app. The actual Mac app and emulator paired using the emulator's host route. Transfers through Finder Services and the Android picker completed in both directions with identical bytes.
-- The Mac and a Samsung Galaxy M35 paired over the local network. The Samsung reconnected after the Mac app quit and reopened. The final build automatically accepted a 2 MiB file on each device, and both files matched the original bytes.
-- The native Mac notch was exercised on the built-in display. Its pointer target occupies the 156-point cutout width. Simulated pointer and scroll events in the cutout opened it, moved to the next page and returned it to rest. Planned system-key routing passed a dry run. Physical trackpad feel, haptics and the hardware key permissions flow still need hands-on verification.
-- The Samsung did not complete Bluetooth-only reconnection in the hardware check. Phone-specific notification and calling permissions, trackpad feel, and day-long battery impact remain unverified. Cellular call controls depend on Android permissions. Dial actions open Android's system dialer for confirmation.
-- Local Mac Now Playing currently integrates with Apple Music. Webcam as a system camera, system-wide media, lock-screen widgets, native Shortcuts discovery, and other platform-specific parity work remain open. Hands-free audio routing is experimental and requires a separate system Bluetooth pairing.
+# Android
+./android/gradlew -p android :app:assembleDebug
+~~~
 
-[Build contract](BUILD-SPEC.md)
+The Android APK is written to `android/app/build/outputs/apk/debug/app-debug.apk`. See the [development guide](docs/DEVELOPMENT.md) for validation, paired builds, and signing.
+
+## Privacy and permissions
+
+Pair only the devices you want to share with. Enable Calendar for events, Accessibility for supported hardware-key overlays, and Android notification access for mirroring. The optional Mac visualizer reduces system audio to five levels in memory. Weather sends your chosen city search and coordinates to Open-Meteo.
+
+## Support
+
+<a href="https://buymeacoffee.com/rtx09x"><img src="android/app/src/main/res/drawable-nodpi/buy_me_a_coffee.png" width="160" alt="Buy me a coffee"></a>

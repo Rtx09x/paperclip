@@ -36,6 +36,7 @@ struct TransferItem: Identifiable, Codable {
     var approved = false
     var retired = false
     var locallyPaused = false
+    var remotelyPaused: Bool?
     var partialURL: URL?
     var pendingCommit: PendingCommit?
     var pendingCancellation = false
@@ -45,9 +46,11 @@ struct TransferItem: Identifiable, Codable {
 
     enum CodingKeys: String, CodingKey {
         case id, name, size, direction, date, status, bytesTransferred, fileURL, error, sha256
-        case approved, retired, locallyPaused, partialURL, pendingCommit, pendingCancellation
+        case approved, retired, locallyPaused, remotelyPaused, partialURL, pendingCommit, pendingCancellation
         case managedSource, outboxFingerprint, sourceFingerprint
     }
+
+    var canResume: Bool { status == .paused && (locallyPaused || remotelyPaused != true) }
 
     init(id: String, name: String, size: Int64, direction: Direction, status: Status, fileURL: URL? = nil) {
         self.id = id

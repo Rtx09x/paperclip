@@ -30,10 +30,16 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
-internal const val BLE_RECORD_MAX = 8192
 private const val LOG_TAG = "PaperClipBluetooth"
-private val GATT_SERVICE = UUID.fromString("b4817810-b88c-4d86-ba6b-bdcf870c34d0")
-internal val bleMessageTypes = setOf("ping", "pong", "presence", "battery", "ring", "stopRing", "ringState", "link", "error")
+internal val GATT_SERVICE = UUID.fromString("b4817810-b88c-4d86-ba6b-bdcf870c34d0")
+internal val bleMessageTypes = setOf(
+    "ping", "pong", "presence", "battery", "ring", "stopRing", "ringState", "callState",
+    "callRefresh", "callCommand", "link", "error", "proximity", "proximitySample",
+)
+internal val bleFeatureTypes = setOf(
+    "capabilities", "clipboard", "getClipboard", "mediaRequest", "mediaState", "mediaCommand",
+    "photoRequest", "photoCanceled", "photoResult",
+)
 
 /** Scans for PaperClip peripherals and accepts only the remembered authenticated peer. */
 @SuppressLint("MissingPermission")
@@ -41,6 +47,7 @@ internal class BleDialer(
     private val context: Context,
     private val secret: ByteArray,
     private val localName: String,
+    private val purpose: String? = null,
 ) : Closeable {
     private val closed = AtomicBoolean(false)
     private val candidates = ArrayBlockingQueue<BluetoothDevice>(6)
@@ -70,7 +77,7 @@ internal class BleDialer(
             Log.d(LOG_TAG, "Looking for the paired Bluetooth service")
             scanner.startScan(
                 listOf(ScanFilter.Builder().setServiceUuid(ParcelUuid(GATT_SERVICE)).build()),
-                ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
+                ScanSettings.Builder().setScanMode(if (purpose == "proximity") ScanSettings.SCAN_MODE_BALANCED else ScanSettings.SCAN_MODE_LOW_LATENCY).build(),
                 callback,
             )
             repeat(3) {
@@ -91,20 +98,21 @@ internal class BleDialer(
     }
 
     private fun authenticate(device: BluetoothDevice): OpenLink {
-        val connection = BlePipe(context)
+        val connection = BlePipe(context, requestLargerMtu = purpose == null)
         pipe.set(connection)
         try {
             if (closed.get()) throw IOException("Bluetooth connection cancelled")
             connection.connect(device)
             val (frames, name) = SecureFrames.connect(
                 connection.input, connection.output, secret, localName,
-                transport = "ble/", maximumRecordSize = BLE_RECORD_MAX,
+                transport = "ble/", maximumRecordSize = BLE_RECORD_MAX, purpose = purpose,
             )
+            connection.useNegotiatedPacketSize = frames.bluetoothPayloads
             if (closed.get() || !pipe.compareAndSet(connection, null)) {
                 throw IOException("Bluetooth connection cancelled")
             }
             Log.d(LOG_TAG, "Bluetooth link authenticated")
-            return OpenLink(frames, name, ConnectionTransport.BLUETOOTH, connection)
+            return OpenLink(frames, name, ConnectionTransport.BLUETOOTH, connection, readRssi = connection::readRssi)
         } catch (exception: Exception) {
             Log.d(LOG_TAG, "Bluetooth connection ended: ${exception.javaClass.simpleName}")
             pipe.compareAndSet(connection, null)
@@ -137,13 +145,21 @@ internal class BleDialer(
 
 @SuppressLint("MissingPermission")
 @Suppress("DEPRECATION")
-private class BlePipe(private val context: Context) : Closeable {
+private class BlePipe(
+    private val context: Context,
+    private val requestLargerMtu: Boolean,
+) : Closeable {
     private val established = CompletableFuture<Unit>()
     private val pendingWrite = AtomicReference<CompletableFuture<Unit>?>()
+    private val pendingRssi = AtomicReference<CompletableFuture<Int?>?>()
+    private val gattOperations = Any()
     private val closed = AtomicBoolean(false)
     private val gatt = AtomicReference<BluetoothGatt?>()
     private val received = ArrayBlockingQueue<ByteArray>(512)
+    private val discovering = AtomicBoolean(false)
     @Volatile private var c2s: BluetoothGattCharacteristic? = null
+    @Volatile private var packetSize = DEFAULT_PACKET_SIZE
+    @Volatile var useNegotiatedPacketSize = false
 
     val input: InputStream = object : InputStream() {
         private var packet = ByteArray(0)
@@ -175,8 +191,9 @@ private class BlePipe(private val context: Context) : Closeable {
         override fun write(buffer: ByteArray, offset: Int, length: Int) {
             var position = offset
             val end = offset + length
+            val limit = if (useNegotiatedPacketSize) packetSize else DEFAULT_PACKET_SIZE
             while (position < end) {
-                val next = minOf(position + PACKET_SIZE, end)
+                val next = minOf(position + limit, end)
                 writePacket(buffer.copyOfRange(position, next))
                 position = next
             }
@@ -188,10 +205,20 @@ private class BlePipe(private val context: Context) : Closeable {
             if (closed.get()) return
             Log.d(LOG_TAG, "GATT connection state: $newState, status: $status")
             if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
-                if (!runCatching { link.discoverServices() }.getOrDefault(false)) close()
+                if (!requestLargerMtu || !runCatching { link.requestMtu(MAX_PACKET_SIZE + 3) }.getOrDefault(false)) {
+                    discoverServices(link)
+                }
             } else if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
                 close()
             }
+        }
+
+        override fun onMtuChanged(link: BluetoothGatt, mtu: Int, status: Int) {
+            if (closed.get() || !requestLargerMtu) return
+            if (status == BluetoothGatt.GATT_SUCCESS) {
+                packetSize = (mtu - 3).coerceIn(DEFAULT_PACKET_SIZE, MAX_PACKET_SIZE)
+            }
+            discoverServices(link)
         }
 
         override fun onServicesDiscovered(link: BluetoothGatt, status: Int) {
@@ -214,6 +241,10 @@ private class BlePipe(private val context: Context) : Closeable {
             if (status == BluetoothGatt.GATT_SUCCESS) write?.complete(Unit) else close()
         }
 
+        override fun onReadRemoteRssi(link: BluetoothGatt, rssi: Int, status: Int) {
+            pendingRssi.get()?.complete(rssi.takeIf { status == BluetoothGatt.GATT_SUCCESS })
+        }
+
         override fun onCharacteristicChanged(link: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
             characteristic.value?.let { consume(characteristic, it) }
         }
@@ -224,7 +255,7 @@ private class BlePipe(private val context: Context) : Closeable {
 
         private fun consume(characteristic: BluetoothGattCharacteristic, value: ByteArray) {
             if (closed.get() || characteristic.uuid != S2C) return
-            if (value.size !in 1..PACKET_SIZE || !received.offer(value.copyOf())) close()
+            if (value.size !in 1..MAX_PACKET_SIZE || !received.offer(value.copyOf())) close()
         }
     }
 
@@ -238,6 +269,27 @@ private class BlePipe(private val context: Context) : Closeable {
             throw IOException("Bluetooth connection closed")
         }
         established.get(10, TimeUnit.SECONDS)
+        // The Mac can acknowledge subscription before its indication path is ready.
+        // This runs once on the Bluetooth dial worker, before the first handshake write.
+        Thread.sleep(500)
+        if (closed.get()) throw IOException("Bluetooth connection closed")
+    }
+
+    fun readRssi(): Int? = synchronized(gattOperations) {
+        val link = gatt.get() ?: return@synchronized null
+        val completion = CompletableFuture<Int?>()
+        if (!pendingRssi.compareAndSet(null, completion)) return@synchronized null
+        try {
+            if (!closed.get() && link.readRemoteRssi()) completion.get(3, TimeUnit.SECONDS) else null
+        } finally {
+            pendingRssi.compareAndSet(completion, null)
+        }
+    }
+
+    private fun discoverServices(link: BluetoothGatt) {
+        if (discovering.compareAndSet(false, true) &&
+            !runCatching { link.discoverServices() }.getOrDefault(false)
+        ) close()
     }
 
     private fun subscribe(link: BluetoothGatt): Boolean {
@@ -263,7 +315,7 @@ private class BlePipe(private val context: Context) : Closeable {
         return false
     }
 
-    private fun writePacket(bytes: ByteArray) {
+    private fun writePacket(bytes: ByteArray) = synchronized(gattOperations) {
         val link = gatt.get() ?: throw IOException("Bluetooth connection closed")
         val characteristic = c2s ?: throw IOException("Bluetooth characteristic unavailable")
         val completion = CompletableFuture<Unit>()
@@ -293,6 +345,7 @@ private class BlePipe(private val context: Context) : Closeable {
         val failure = IOException("Bluetooth connection closed")
         established.completeExceptionally(failure)
         pendingWrite.getAndSet(null)?.completeExceptionally(failure)
+        pendingRssi.getAndSet(null)?.completeExceptionally(failure)
         received.clear()
         received.offer(ByteArray(0))
         gatt.getAndSet(null)?.let(::closeGatt)
@@ -304,7 +357,8 @@ private class BlePipe(private val context: Context) : Closeable {
     }
 
     companion object {
-        private const val PACKET_SIZE = 20
+        private const val DEFAULT_PACKET_SIZE = 20
+        private const val MAX_PACKET_SIZE = 512
         private val C2S = UUID.fromString("b4817810-b88c-4d86-ba6b-bdcf870c34d1")
         private val S2C = UUID.fromString("b4817810-b88c-4d86-ba6b-bdcf870c34d2")
         private val CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")

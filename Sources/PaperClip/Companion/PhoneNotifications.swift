@@ -9,11 +9,16 @@ struct PhoneNotice: Identifiable, Codable {
     let body: String
     let date: Date
     let canReply: Bool
+    let icon: Data?
     let clearable: Bool
 
     init?(_ message: [String: Any]) {
         guard let id = message["id"] as? String, !id.isEmpty,
               let app = message["app"] as? String else { return nil }
+        if let encoded = message["icon"] as? String, encoded.utf8.count <= 48_000,
+           let data = Data(base64Encoded: encoded), data.starts(with: [137,80,78,71,13,10,26,10]) {
+            icon = data
+        } else { icon = nil }
         self.id = id
         self.app = app
         package = message["package"] as? String ?? app
@@ -72,27 +77,41 @@ final class PhoneNotifications: NSObject, ObservableObject, UNUserNotificationCe
         history = Array(history.prefix(200))
         persist()
         let content = UNMutableNotificationContent()
-        content.title = item.title.isEmpty ? item.app : item.title
-        if content.title != item.app { content.subtitle = item.app }
+        content.title = item.app
+        if item.title != item.app { content.subtitle = item.title }
+        content.threadIdentifier = item.package
         content.body = item.body
         content.sound = .default
         content.categoryIdentifier = "phone" + (item.canReply ? ".reply" : "") + (item.clearable ? ".clear" : "")
-        center?.add(UNNotificationRequest(identifier: item.id, content: content, trigger: nil))
+        guard let center else { return }
+        var temporaryIcon: URL?
+        if let data = item.icon {
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+            if (try? data.write(to: file)) != nil {
+                temporaryIcon = file
+                if let attachment = try? UNNotificationAttachment(identifier: "source", url: file) {
+                    content.attachments = [attachment]
+                }
+            }
+        }
+        let cleanup = temporaryIcon
+        center.add(UNNotificationRequest(identifier: item.id, content: content, trigger: nil)) { _ in
+            if let cleanup { try? FileManager.default.removeItem(at: cleanup) }
+        }
     }
 
-    func sendPrompt(title: String, body: String, id: String) {
+    func sendPrompt(title: String, body: String, id: String, sound: Bool = true) {
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
-        content.sound = .default
+        content.sound = sound ? .default : nil
         center?.add(UNNotificationRequest(identifier: id, content: content, trigger: nil))
     }
 
     func presentCall(_ call: NotchCall) {
         let content = UNMutableNotificationContent()
-        content.title = "Incoming call"
+        content.title = call.sourceApp.map { "Incoming \($0) call" } ?? "Incoming call"
         content.body = call.title
-        content.sound = .default
         let controls = (call.actions.contains("answer"), call.actions.contains("decline"))
         switch controls {
         case (true, true): content.categoryIdentifier = "incomingCall"
@@ -104,13 +123,34 @@ final class PhoneNotifications: NSObject, ObservableObject, UNUserNotificationCe
     }
 
     func remove(_ id: String) {
+        center?.removePendingNotificationRequests(withIdentifiers: [id])
         center?.removeDeliveredNotifications(withIdentifiers: [id])
     }
 
     func clear() {
-        center?.removeDeliveredNotifications(withIdentifiers: history.map(\.id))
+        let ids = history.map(\.id)
+        center?.removePendingNotificationRequests(withIdentifiers: ids)
+        center?.removeDeliveredNotifications(withIdentifiers: ids)
         history.removeAll()
         persist()
+    }
+
+    func clearPeer() {
+        clear()
+        guard let center else { return }
+        let prompts = ["phone-battery", "localRing", "photo-request"]
+        center.removePendingNotificationRequests(withIdentifiers: prompts)
+        center.removeDeliveredNotifications(withIdentifiers: prompts)
+        center.getDeliveredNotifications { items in
+            let ids = items.compactMap { item -> String? in
+                let category = item.request.content.categoryIdentifier
+                return category == "phone" || category.hasPrefix("phone.") || category.hasPrefix("incomingCall")
+                    ? item.request.identifier : nil
+            }
+            Task { @MainActor in
+                UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
+            }
+        }
     }
 
     private func persist() {

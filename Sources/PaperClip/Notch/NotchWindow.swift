@@ -26,14 +26,24 @@ extension NSScreen {
 
 @MainActor
 final class NotchSurface: NSObject {
+    enum Feedback { case hover, drop, timerDetent }
     var screen: NSScreen
     let id: CGDirectDisplayID
     let panel: NotchPanel
     let host: NotchHost
+    private let presentation = NotchPresentation()
+    private let container = NSView()
+    private let shadowLayer = CALayer()
+    private let shadowPanel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    private let shadowContainer = NSView()
     private weak var controller: NotchController?
     private var targetFrame = NSRect.zero
+    private(set) var presentedFrame = NSRect.zero
     private var sizeAnimation: NotchFrameAnimation?
     private var displayLink: CADisplayLink?
+    private var pull: CGFloat = 0
+    private var wasExpanded = false
+    private var wasShowingMediaOutput = false
 
     init(screen: NSScreen, id: CGDirectDisplayID, controller: NotchController) {
         self.screen = screen
@@ -41,15 +51,29 @@ final class NotchSurface: NSObject {
         self.controller = controller
         panel = NotchPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         host = NotchHost(
-            rootView: NotchView(controller: controller, screenID: id, cutout: screen.notchWidth, band: screen.safeAreaInsets.top)
+            rootView: NotchView(controller: controller, presentation: presentation, screenID: id, cutout: screen.notchWidth, band: screen.safeAreaInsets.top)
         )
         super.init()
         panel.controller = controller
         panel.displayID = id
         host.controller = controller
         host.displayID = id
-        host.registerForDraggedTypes([.fileURL])
-        panel.contentView = host
+        host.registerForDraggedTypes([.fileURL, .URL, .string])
+        container.addSubview(host)
+        shadowContainer.wantsLayer = true
+        shadowLayer.shadowColor = NSColor.black.cgColor
+        shadowLayer.shadowRadius = 18
+        shadowLayer.shadowOffset = CGSize(width: 0, height: -8)
+        shadowContainer.layer?.addSublayer(shadowLayer)
+        shadowPanel.contentView = shadowContainer
+        shadowPanel.backgroundColor = .clear
+        shadowPanel.isOpaque = false
+        shadowPanel.hasShadow = false
+        shadowPanel.ignoresMouseEvents = true
+        shadowPanel.hidesOnDeactivate = false
+        shadowPanel.animationBehavior = .none
+        shadowPanel.isExcludedFromWindowsMenu = true
+        panel.contentView = container
         panel.title = "PaperClip notch"
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -60,6 +84,7 @@ final class NotchSurface: NSObject {
         panel.isExcludedFromWindowsMenu = true
         panel.animationBehavior = .none
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
+        shadowPanel.level = panel.level
         panel.setAccessibilityTitle("PaperClip notch")
     }
 
@@ -67,7 +92,7 @@ final class NotchSurface: NSObject {
 
     var expandedWidth: CGFloat {
         let scale = max(0.85, min(controller?.preferences.scale ?? 1, 1.2))
-        return min(342 * scale, screen.frame.width - 24)
+        return min(NotchDesign.expandedWidth * scale, screen.frame.width - 24)
     }
 
     var restingFrame: NSRect {
@@ -75,9 +100,25 @@ final class NotchSurface: NSObject {
         return compactFrame(for: activity)
     }
 
+    var contourWidth: CGFloat {
+        guard let controller else { return screen.notchWidth }
+        if case .hud(let hud) = controller.compactActivity, hud.usesCompactToggle { return compactWidth(extra: NotchDesign.toggleStripExtraWidth) }
+        if case .hud(let hud) = controller.compactActivity, hud.isPowerFeedback {
+            return powerStripWidth(for: hud)
+        }
+        return compactWidth(extra: max(NotchDesign.mediaCompactExtraWidth, controller.compactActivity.extraCompactWidth(controller: controller)))
+    }
+
+    private func compactWidth(extra: CGFloat) -> CGFloat {
+        let scale = max(0.85, min(controller?.preferences.scale ?? 1, 1.2))
+        let limit = max(screen.notchWidth + 18, expandedWidth - 10)
+        return min(screen.notchWidth + extra * scale, limit, screen.frame.width - 24)
+    }
+
     func containsPointer(_ point: NSPoint, includingDestination: Bool = false) -> Bool {
-        panel.frame.containsNotchPointer(point)
-            || (includingDestination && targetFrame.containsNotchPointer(point))
+        let margin = includingDestination ? NotchDesign.hoverBuffer : 0
+        return presentedFrame.insetBy(dx: -margin, dy: -margin).containsNotchPointer(point)
+            || (includingDestination && targetFrame.insetBy(dx: -margin, dy: -margin).containsNotchPointer(point))
     }
 
     func layout(animated: Bool) {
@@ -86,63 +127,145 @@ final class NotchSurface: NSObject {
             ? [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
             : [.canJoinAllSpaces, .stationary, .ignoresCycle]
         if panel.collectionBehavior != behavior { panel.collectionBehavior = behavior }
+        if shadowPanel.collectionBehavior != behavior { shadowPanel.collectionBehavior = behavior }
         let sharing: NSWindow.SharingType = controller.preferences.hideFromCapture ? .none : .readOnly
         if panel.sharingType != sharing { panel.sharingType = sharing }
+        if shadowPanel.sharingType != sharing { shadowPanel.sharingType = sharing }
         host.setTouchFeedbackEnabled(controller.preferences.haptics)
 
         let band = screen.safeAreaInsets.top
         let cutout = screen.notchWidth
         if host.rootView.cutout != cutout || host.rootView.band != band {
-            host.rootView = NotchView(controller: controller, screenID: id, cutout: cutout, band: band)
+            host.rootView = NotchView(controller: controller, presentation: presentation, screenID: id, cutout: cutout, band: band)
+        }
+
+        if controller.welcomeScreen == id {
+            resize(to: frame(width: expandedWidth, height: band + NotchWelcomeView.contentHeight), animated: false)
+            return
         }
 
         let activity = controller.activity(on: id)
         let expanded = controller.isExpanded(on: id)
+        if expanded && wasExpanded && wasShowingMediaOutput != controller.showsMediaOutput {
+            presentation.resizingMediaOutput = true
+        }
+        if !expanded { presentation.resizingMediaOutput = false }
+        wasShowingMediaOutput = controller.showsMediaOutput
+        if expanded && !presentation.expandedContentVisible { presentation.expandedContentVisible = true }
+        if !expanded { pull = 0 }
+        let restBand = band > 0 ? band : 28
         let destination = expanded
-            ? frame(width: expandedWidth, height: band + activity.expandedHeight)
+            ? frame(width: expandedWidth, height: restBand + controller.expandedHeight(for: activity) + pull)
             : compactFrame(for: activity)
-        resize(to: destination, animated: animated && panel.isVisible)
+        let opening = expanded && !wasExpanded
+        wasExpanded = expanded
+        resize(to: destination, animated: animated && panel.isVisible, opening: opening)
+    }
+
+    func setPull(_ distance: CGFloat, released: Bool) {
+        guard let controller, controller.isExpanded(on: id), !controller.reduceMotion else { return }
+        let next = NotchDesign.pull(for: distance)
+        guard next != pull else { return }
+        pull = next
+        let band = screen.safeAreaInsets.top
+        let height = (band > 0 ? band : 28) + controller.expandedHeight(for: controller.activity(on: id)) + pull
+        let destination = frame(width: expandedWidth, height: height)
+        if released {
+            resize(to: destination, animated: true, springReturn: true)
+        } else {
+            stopAnimation()
+            targetFrame = destination
+            let envelope = frame(width: expandedWidth, height: height - pull + NotchDesign.maximumPull)
+            if !panel.frame.contains(envelope) { panel.setFrame(envelope, display: false) }
+            present(destination)
+        }
     }
 
     func close() {
         stopAnimation()
+        presentation.expandedContentVisible = false
+        presentation.resizingMediaOutput = false
+        shadowPanel.close()
         panel.close()
     }
 
-    func pulse(_ pattern: NSHapticFeedbackManager.FeedbackPattern) {
-        guard controller?.preferences.haptics == true, host.hasTrackpadContact else { return }
-        if pattern == .generic && !host.hasTrackpadHoverContact { return }
-        if pattern == .alignment && !host.hasRecentTrackpadMotion { return }
+    func pulse(_ feedback: Feedback) {
+        guard controller?.preferences.haptics == true else { return }
+        switch feedback {
+        case .hover: break
+        case .drop, .timerDetent: guard host.hasTrackpadContact, host.hasRecentTrackpadMotion else { return }
+        }
+        let pattern: NSHapticFeedbackManager.FeedbackPattern = feedback == .hover ? .levelChange : .alignment
         NSHapticFeedbackManager.defaultPerformer.perform(pattern, performanceTime: .now)
     }
 
     private func compactFrame(for activity: NotchActivity) -> NSRect {
-        guard activity != .quiet, activity != .phone, activity != .phoneActions,
+        guard activity != .quiet,
               let controller else { return target }
         let band = screen.safeAreaInsets.top
-        let scale = max(0.85, min(controller.preferences.scale, 1.2))
-        let width = screen.notchWidth + activity.extraCompactWidth(controller: controller) * scale
-        let compactLimit = max(screen.notchWidth + 18, expandedWidth - 10)
         let height = (band > 0 ? band : 28) + activity.extraCompactHeight
-        return frame(width: min(width, compactLimit, screen.frame.width - 24), height: height)
+        let width: CGFloat
+        if controller.retractingStrip {
+            width = controller.retainsStripCorners
+                ? NotchDesign.trackRetractionWidth(physicalWidth: screen.notchWidth, compactWidth: contourWidth)
+                : screen.notchWidth
+        } else if activity.usesLevelStrip {
+            let centralGap = band > 0 ? screen.notchWidth : 10
+            let wings = activity == .drop
+                ? activity.extraCompactWidth(controller: controller)
+                : NotchHUDLevel.stripWidth(cutout: 0, showsNumber: controller.preferences.showHUDNumbers != false)
+            width = min(screen.frame.width - 24, centralGap + wings)
+        } else if case .hud(let hud) = activity, hud.usesCompactToggle {
+            width = compactWidth(extra: NotchDesign.toggleStripExtraWidth)
+        } else if case .hud(let hud) = activity {
+            width = hud.isPowerFeedback ? powerStripWidth(for: hud) : expandedWidth
+        } else {
+            width = compactWidth(extra: activity.extraCompactWidth(controller: controller))
+        }
+        return frame(width: width, height: height)
     }
 
-    private func resize(to destination: NSRect, animated: Bool) {
-        let current = panel.frame
+    private func powerStripWidth(for hud: NotchHUD) -> CGFloat {
+        let centralGap = screen.safeAreaInsets.top > 0 ? screen.notchWidth : 10
+        let font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        let titleWidth = ceil((hud.title as NSString).size(withAttributes: [.font: font]).width)
+        let wing = max(hud.fraction == nil ? 106 : 96, titleWidth + NotchDesign.compactTopCorner + 20)
+        return min(screen.frame.width - 24, centralGap + 2 * wing)
+    }
+
+    private func resize(to destination: NSRect, animated: Bool, springReturn: Bool = false, opening: Bool = false) {
+        let current = presentedFrame
         guard destination != targetFrame || (!animated && destination != current) else { return }
         targetFrame = destination
         if !animated || current.isEmpty || current == destination {
             stopAnimation()
-            panel.setFrame(destination, display: true)
+            settle(at: destination)
             return
         }
 
-        let grows = destination.height > current.height + 12
-        let shrinks = destination.height < current.height - 12
-        sizeAnimation = NotchFrameAnimation(
+        let heightDelta = destination.height - current.height
+        let isOpening = opening
+        let isClosing = destination.height <= restingFrame.height + 12 && current.height > restingFrame.height + 12
+        let compactTransition = !presentation.expandedContentVisible && !opening
+        let travel = max(abs(destination.width - current.width) / 186, abs(heightDelta) / 81)
+        let duration: Double
+        if isOpening { duration = NotchDesign.openDuration / NotchDesign.speed }
+        else if compactTransition {
+            duration = NotchDesign.stripTransitionDuration / NotchDesign.speed
+        }
+        else if isClosing { duration = NotchDesign.closeDuration / NotchDesign.speed }
+        else if springReturn { duration = NotchDesign.pullReturnDuration }
+        else { duration = 0.18 * min(1, max(0.55, sqrt(travel))) }
+        let animation = NotchFrameAnimation(
             start: current, end: destination, startedAt: CACurrentMediaTime(),
-            duration: grows ? 0.19 : shrinks ? 0.17 : 0.145
+            duration: duration, opening: isOpening || springReturn,
+            reversible: compactTransition
         )
+        sizeAnimation = animation
+        // Keep the WindowServer surface stationary during the spring. AppKit lays
+        // out only the notch content while it moves within the transition's bounds.
+        panel.setFrame(animation.envelope, display: false)
+        present(current)
         guard displayLink == nil else { return }
         let link = panel.displayLink(target: self, selector: #selector(animateFrame(_:)))
         displayLink = link
@@ -154,10 +277,54 @@ final class NotchSurface: NSObject {
         let elapsed = link.targetTimestamp - motion.startedAt
         if elapsed >= motion.duration {
             stopAnimation()
-            panel.setFrame(motion.end, display: true)
+            settle(at: motion.end)
         } else {
-            panel.setFrame(motion.sample(elapsed: elapsed), display: false)
+            present(motion.sample(elapsed: elapsed))
         }
+    }
+
+    private func present(_ frame: NSRect) {
+        presentedFrame = frame
+        host.frame = frame.offsetBy(dx: -panel.frame.minX, dy: -panel.frame.minY)
+        let shadowBounds = shadowEnvelope(panel.frame)
+        if shadowPanel.frame != shadowBounds { shadowPanel.setFrame(shadowBounds, display: false) }
+        let band = screen.safeAreaInsets.top > 0 ? screen.safeAreaInsets.top : 28
+        let outline = NotchOutline(restHeight: band,
+                                   physicalWidth: screen.safeAreaInsets.top > 0 && controller?.retainsStripCorners != true ? screen.notchWidth : 0,
+                                   compactWidth: contourWidth)
+        var transform = CGAffineTransform(a: 1, b: 0, c: 0, d: -1,
+                                         tx: frame.minX - shadowBounds.minX, ty: frame.maxY - shadowBounds.minY)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shadowLayer.frame = shadowContainer.bounds
+        shadowLayer.shadowPath = outline.path(in: CGRect(origin: .zero, size: frame.size)).cgPath.copy(using: &transform)
+        let shadowProgress = min(1, max(0, (frame.height - band) / 144))
+        shadowLayer.shadowOpacity = presentation.expandedContentVisible || controller?.welcomeScreen == id ?
+            Float(shadowProgress * shadowProgress * (3 - 2 * shadowProgress)) * 0.45 : 0
+        CATransaction.commit()
+        if shadowLayer.shadowOpacity > 0 && panel.isVisible {
+            if !shadowPanel.isVisible { shadowPanel.order(.below, relativeTo: panel.windowNumber) }
+        } else if shadowPanel.isVisible {
+            shadowPanel.orderOut(nil)
+        }
+    }
+
+    private func settle(at frame: NSRect) {
+        let expanded = controller?.isExpanded(on: id) == true
+        if !expanded && presentation.expandedContentVisible { presentation.expandedContentVisible = false }
+        // Keep the same backing surface through the last frame of the spring.
+        // Reclaim its transparent margins when the notch comes back to rest.
+        if panel.frame != frame && (!expanded || !panel.frame.contains(frame)) {
+            panel.setFrame(frame, display: false)
+        }
+        present(frame)
+        if presentation.resizingMediaOutput { presentation.resizingMediaOutput = false }
+        controller?.surfaceDidSettle(on: id)
+    }
+
+    private func shadowEnvelope(_ frame: NSRect) -> NSRect {
+        NSRect(x: frame.minX - 40, y: frame.minY - 40,
+               width: frame.width + 80, height: frame.height + 40)
     }
 
     private func stopAnimation() {
@@ -172,312 +339,23 @@ final class NotchSurface: NSObject {
     }
 }
 
-struct NotchFrameAnimation {
-    let start: NSRect
-    let end: NSRect
-    let startedAt: TimeInterval
-    let duration: TimeInterval
-
-    func sample(elapsed: TimeInterval) -> NSRect {
-        let t = min(1, max(0, elapsed / duration))
-        let progress = 0.92 * t * t * (3 - 2 * t) + 0.08 * t
-        let width = start.width + (end.width - start.width) * progress
-        let height = start.height + (end.height - start.height) * progress
-        let midX = start.midX + (end.midX - start.midX) * progress
-        let maxY = start.maxY + (end.maxY - start.maxY) * progress
-        return NSRect(x: midX - width / 2, y: maxY - height, width: width, height: height)
-    }
-}
-
-@MainActor
-final class NotchPanel: NSPanel {
-    weak var controller: NotchController?
-    var displayID: CGDirectDisplayID = 0
-    private var scrollGesture = NotchScrollGesture()
-
-    override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { false }
-
-    override func sendEvent(_ event: NSEvent) {
-        if event.type == .rightMouseDown, let view = contentView {
-            controller?.contextMenuWillOpen(on: displayID)
-            let menu = NSMenu()
-            addMenuItem("Settings…", action: #selector(openSettings), to: menu)
-            addMenuItem("History", action: #selector(openHistory), to: menu)
-            menu.addItem(.separator())
-            addMenuItem("Quit PaperClip", action: #selector(quit), to: menu)
-            NSMenu.popUpContextMenu(menu, with: event, for: view)
-            controller?.contextMenuDidClose()
-            return
-        }
-        if event.type == .keyDown && event.keyCode == 53 {
-            controller?.collapse()
-            return
-        }
-        if event.type == .scrollWheel && handleScroll(event) { return }
-        super.sendEvent(event)
-    }
-
-    private func addMenuItem(_ title: String, action: Selector, to menu: NSMenu) {
-        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
-        item.target = self
-        menu.addItem(item)
-    }
-
-    @objc private func openSettings() {
-        controller?.collapse()
-        controller?.actions.settings()
-    }
-
-    @objc private func openHistory() {
-        controller?.collapse()
-        controller?.actions.history()
-    }
-
-    @objc private func quit() { controller?.actions.quit() }
-
-    private func handleScroll(_ event: NSEvent) -> Bool {
-        guard event.hasPreciseScrollingDeltas else { return false }
-        switch scrollGesture.handle(
-            x: event.scrollingDeltaX, y: event.scrollingDeltaY,
-            phase: event.phase, momentum: event.momentumPhase,
-            natural: event.isDirectionInvertedFromDevice,
-            scrollsContent: controller?.canScrollContent(on: displayID) == true
-        ) {
-        case .passThrough:
-            return false
-        case .consume:
-            break
-        case .up:
-            controller?.collapse(silence: true, suppressingHoverOn: displayID)
-        case .down:
-            controller?.advance(screen: displayID)
-        case .left:
-            controller?.performHorizontalSwipe(left: true, on: displayID)
-        case .right:
-            controller?.performHorizontalSwipe(left: false, on: displayID)
-        }
-        return true
-    }
-}
-
-struct NotchScrollGesture {
-    enum Result: Equatable {
-        case passThrough, consume, up, down, left, right
-    }
-
-    private var x: CGFloat = 0
-    private var y: CGFloat = 0
-    private var active = false
-    private var acted = false
-    private var scrollsContent = false
-
-    mutating func handle(x: CGFloat, y: CGFloat, phase: NSEvent.Phase, momentum: NSEvent.Phase,
-                         natural: Bool, scrollsContent: Bool) -> Result {
-        if !momentum.isEmpty { return self.scrollsContent ? .passThrough : .consume }
-        guard !phase.isEmpty else { return .passThrough }
-        if phase.contains(.ended) || phase.contains(.cancelled) {
-            active = false
-            return self.scrollsContent ? .passThrough : .consume
-        }
-        if phase.contains(.mayBegin) && !phase.contains(.began) {
-            return scrollsContent ? .passThrough : .consume
-        }
-        if !active || phase.contains(.began) {
-            active = true
-            acted = false
-            self.x = 0
-            self.y = 0
-            self.scrollsContent = scrollsContent
-        }
-        guard !self.scrollsContent else { return .passThrough }
-        guard !acted else { return .consume }
-
-        // Normalize to the physical gesture. In AppKit's natural scroll direction,
-        // the negative vertical delta corresponds to fingers traveling upward.
-        let direction: CGFloat = natural ? 1 : -1
-        self.x += x * direction
-        self.y += y * direction
-        let distanceX = abs(self.x)
-        let distanceY = abs(self.y)
-        if distanceY >= 28 && distanceY > distanceX * 1.35 {
-            acted = true
-            return self.y < 0 ? .up : .down
-        }
-        if distanceX >= 40 && distanceX > distanceY * 1.35 {
-            acted = true
-            return self.x < 0 ? .left : .right
-        }
-        return .consume
-    }
-}
-
-@MainActor
-final class NotchHost: NSView {
-    private let hostingView: NotchContentHost
-
-    var rootView: NotchView {
-        get { hostingView.rootView }
-        set { hostingView.rootView = newValue }
-    }
-
-    init(rootView: NotchView) {
-        hostingView = NotchContentHost(rootView: rootView)
-        super.init(frame: .zero)
-        hostingView.touchObserver = self
-        hostingView.sizingOptions = []
-        hostingView.autoresizingMask = [.width, .height]
-        hostingView.frame = bounds
-        addSubview(hostingView)
-        addTrackingArea(NSTrackingArea(
-            rect: .zero,
-            options: [.mouseEnteredAndExited, .inVisibleRect, .activeAlways, .enabledDuringMouseDrag],
-            owner: self,
-            userInfo: nil
-        ))
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    var displayID: CGDirectDisplayID = 0
-    weak var controller: NotchController?
-    private var pointerEntryTime: TimeInterval?
-    private var lastTrackpadMovementTime: TimeInterval?
-    private var touching = false
-
-    var hasTrackpadContact: Bool { touching }
-
-    var hasTrackpadHoverContact: Bool {
-        guard let pointerEntryTime, let lastTrackpadMovementTime else { return false }
-        return abs(pointerEntryTime - lastTrackpadMovementTime) < 0.10
-    }
-
-    var hasRecentTrackpadMotion: Bool {
-        guard let lastTrackpadMovementTime else { return false }
-        let age = ProcessInfo.processInfo.systemUptime - lastTrackpadMovementTime
-        return age >= 0 && age < 0.18
-    }
-
-    func setTouchFeedbackEnabled(_ enabled: Bool) {
-        let types: NSTouch.TouchTypeMask = enabled ? .indirect : []
-        guard allowedTouchTypes != types else { return }
-        allowedTouchTypes = types
-        hostingView.allowedTouchTypes = types
-        if !enabled { clearTouchContact() }
-    }
-
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func mouseEntered(with event: NSEvent) {
-        pointerEntryTime = event.timestamp
-        controller?.hover(true, on: displayID)
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        pointerEntryTime = nil
-        clearTouchContact()
-        controller?.hover(false, on: displayID)
-    }
-
-    override func touchesBegan(with event: NSEvent) { updateTouches(event) }
-    override func touchesMoved(with event: NSEvent) { updateTouches(event) }
-    override func touchesEnded(with event: NSEvent) { updateTouches(event) }
-    override func touchesCancelled(with event: NSEvent) { clearTouchContact() }
-
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { dragOperation(sender) }
-
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        let operation = dragOperation(sender)
-        if operation.isEmpty { controller?.dragExited(on: displayID) }
-        return operation
-    }
-
-    override func draggingExited(_ sender: NSDraggingInfo?) {
-        controller?.dragExited(on: displayID)
-    }
-
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        guard let point = window?.convertPoint(toScreen: sender.draggingLocation),
-              controller?.dragEntered(on: displayID, location: point) == true else { return false }
-        let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        return controller?.acceptDrop(urls, on: displayID) == true
-    }
-
-    fileprivate func updateTouches(_ event: NSEvent) {
-        let current = event.touches(matching: .touching, in: self).filter {
-            $0.type == .indirect && !$0.isResting
-        }
-        guard !current.isEmpty else {
-            clearTouchContact()
-            return
-        }
-        touching = true
-        if current.contains(where: { $0.phase == .moved }) {
-            lastTrackpadMovementTime = event.timestamp
-        }
-    }
-
-    fileprivate func clearTouchContact() {
-        touching = false
-        lastTrackpadMovementTime = nil
-    }
-
-    private func dragOperation(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard sender.draggingSourceOperationMask.contains(.copy),
-              sender.draggingPasteboard.availableType(from: [.fileURL]) != nil,
-              let point = window?.convertPoint(toScreen: sender.draggingLocation),
-              controller?.dragEntered(on: displayID, location: point) == true else { return [] }
-        return .copy
-    }
-}
-
-
-@MainActor
-private final class NotchContentHost: NSHostingView<NotchView> {
-    weak var touchObserver: NotchHost?
-
-    override func touchesBegan(with event: NSEvent) {
-        touchObserver?.updateTouches(event)
-        super.touchesBegan(with: event)
-    }
-
-    override func touchesMoved(with event: NSEvent) {
-        touchObserver?.updateTouches(event)
-        super.touchesMoved(with: event)
-    }
-
-    override func touchesEnded(with event: NSEvent) {
-        touchObserver?.updateTouches(event)
-        super.touchesEnded(with: event)
-    }
-
-    override func touchesCancelled(with event: NSEvent) {
-        touchObserver?.clearTouchContact()
-        super.touchesCancelled(with: event)
-    }
-}
-
 extension NotchActivity {
     var expandedHeight: CGFloat {
-        switch self {
-        case .phone, .quiet, .drop, .hud: return 81
-        case .phoneActions: return 100
-        case .call: return 104
-        case .transfer: return 104
-        case .media: return 162
-        case .calendar: return 184
-        }
+        if case .call = self { return 74 }
+        return 144
     }
 
     @MainActor
     func extraCompactWidth(controller: NotchController) -> CGFloat {
         switch self {
-        case .quiet, .phone, .phoneActions: return 0
-        case .drop: return 162
-        case .transfer: return controller.hud == nil ? 152 : 246
+        case .quiet, .main, .timer: return 0
+        case .drop: return 2 * NotchDropStrip.wingWidth
+        case .transfer: return NotchHUDLevel.stripWidth(cutout: 0, showsNumber: controller.preferences.showHUDNumbers != false)
         case .call(let call):
-            return controller.activeTransfer != nil || (call.state == .ringing && controller.hud != nil) ? 250 : 188
-        case .media: return controller.preferences.idleActivity == .combined && controller.snapshot.calendar != nil ? 206 : 142
+            let font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+            let nameWidth = ceil((call.title as NSString).size(withAttributes: [.font: font]).width)
+            return 2 * (min(74, max(54, nameWidth)) + NotchDesign.compactTopCorner + 13)
+        case .media: return controller.preferences.idleActivity == .combined && controller.snapshot.calendar != nil ? 104 : NotchDesign.mediaCompactExtraWidth
         case .calendar: return 132
         case .hud: return 162
         }
@@ -485,9 +363,8 @@ extension NotchActivity {
 
     var extraCompactHeight: CGFloat {
         switch self {
-        case .transfer, .call, .hud: return 9
-        case .drop, .media, .calendar: return 7
-        case .quiet, .phone, .phoneActions: return 2
+        case .call: return NotchDesign.compactBottomExtension
+        case .media, .calendar, .quiet, .main, .timer, .hud, .transfer, .drop: return NotchDesign.compactBottomExtension
         }
     }
 }

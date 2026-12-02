@@ -2,8 +2,13 @@ import Foundation
 
 @MainActor
 final class LinkBluetoothStream: LinkByteStream {
-    static let chunkSize = 20
-    private static let maximumBufferedBytes = LinkWire.maximumBluetoothRecordSize + 4 + 36
+    static let defaultPacketSize = 20
+    static let maximumPacketSize = 512
+    private static let maximumFrameSize = LinkWire.maximumBluetoothRecordSize + 4
+    private static let maximumBufferedBytes = 2 * maximumFrameSize + maximumPacketSize
+
+    private let negotiatedPacketSize: () -> Int
+    var usesExtendedPackets = false
 
     private struct Read {
         let count: Int
@@ -26,7 +31,8 @@ final class LinkBluetoothStream: LinkByteStream {
     private var readScheduled = false
     private var writeScheduled = false
 
-    init(indicate: @escaping (Data) -> Bool, didClose: @escaping () -> Void) {
+    init(packetSize: @escaping () -> Int, indicate: @escaping (Data) -> Bool, didClose: @escaping () -> Void) {
+        negotiatedPacketSize = packetSize
         self.indicate = indicate
         self.didClose = didClose
     }
@@ -37,7 +43,7 @@ final class LinkBluetoothStream: LinkByteStream {
     }
 
     func readExactly(_ count: Int, receive: @escaping (Data?) -> Void) {
-        guard !isClosed, read == nil, (1...Self.maximumBufferedBytes).contains(count) else {
+        guard !isClosed, read == nil, (1...Self.maximumFrameSize).contains(count) else {
             receive(nil)
             return
         }
@@ -46,7 +52,7 @@ final class LinkBluetoothStream: LinkByteStream {
     }
 
     func write(_ data: Data, completion: @escaping (Bool) -> Void) {
-        guard !isClosed, write == nil, (1...Self.maximumBufferedBytes).contains(data.count) else {
+        guard !isClosed, write == nil, (1...Self.maximumFrameSize).contains(data.count) else {
             completion(false)
             return
         }
@@ -101,9 +107,11 @@ final class LinkBluetoothStream: LinkByteStream {
 
     func flushWrites() {
         guard !isClosed, var write else { return }
+        let limit = usesExtendedPackets ? min(negotiatedPacketSize(), Self.maximumPacketSize) : Self.defaultPacketSize
+        let packetSize = max(limit, Self.defaultPacketSize)
         // Yield after submitting a few chunks if the Bluetooth queue has more room.
         for _ in 0..<8 {
-            let end = min(write.offset + Self.chunkSize, write.data.count)
+            let end = min(write.offset + packetSize, write.data.count)
             let chunk = Data(write.data[write.offset..<end])
             guard indicate(chunk) else { return }
             write.offset = end

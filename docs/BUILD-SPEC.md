@@ -14,10 +14,17 @@ The workspace has a Swift pairing mockup and functional reference inventories. R
 - The Mac hosts one local listener advertised as _paperclip._tcp and remembers its last listening port so Android can reconnect directly after restart. Android dials the QR endpoint for pairing and can rediscover the remembered service with Android NSD after address changes. The QR ticket is ephemeral and carries a random shared secret. Store the established credential in macOS Keychain and encrypted with Android Keystore. Authenticate before accepting any feature payload. Maintain one peer. Wi-Fi is the primary route, including hotspot and Bluetooth off. BLE is a separate fallback for small messages and uses the same trust. Never require Internet for the local link.
 - Known sleep stops liveness probes until wake or manual check. Reconnect on network changes and foreground user actions. Treat authenticated activity as evidence of life. After 30 minutes of idle and unknown state, probe once and retry at most twice without waking either device. Do not imply that an aged last-seen value proves the peer is offline. Measure baseline and additional daily drain on both devices. Targets are under 1 percentage point daily idle drain and 30–40 MB idle footprint where feasible.
 - Android shares files and links from system Share and exposes setup, opt-ins and history in the full app. Mac share and notch drag-and-drop start from the same transfer owner. Choose destination per device, default to Downloads/PaperClip where available, independently allow trusted auto-accept. Use a Send subdirectory for outbox files, keep originals and never mirror deletions. Offer, accept, stream bounded chunks and verify before commit. Preserve partial progress where possible, show history and allow pause, resume and cancellation.
-- Native clipboard text and image delivery uses the current paste item. Mac automatic and Android explicit sending, opt-in protection for source-marked sensitive clipboard data, no private clipboard archive. Ring/stop either device, open explicit links, show battery, expose notification replies and dismissal when supported, provide calendar reminders, proximity lock, photo and webcam, media state and control in both directions, widgets, tiles and Siri shortcuts.
-- Ordinary notifications use the native macOS channel. Ringing calls open the notch and hold it open through pointer exit. Click elsewhere collapses while ringing. Swipe up or Mac hardware mute silences both devices where supported. Answer and decline stay explicit. An active call shows identity and elapsed time. Verify phone call privileges and hands-free audio routing on the Samsung before promising them.
+- Native clipboard text and image delivery uses the current paste item. Mac automatic and Android explicit sending, opt-in protection for source-marked sensitive clipboard data, no private clipboard archive. Ring/stop either device, open explicit links, show battery, expose notification replies and dismissal when supported, provide calendar reminders, proximity lock, still-photo capture, media state and control in both directions, and Android tiles.
+- Ordinary notifications use the native macOS channel. Ringing calls open the notch and hold it open through pointer exit. Click elsewhere collapses while ringing. Swipe up or Mac hardware mute silences both devices where supported. Answer and decline stay explicit. An active call shows identity and elapsed time. The first release controls calls on the phone. Mac microphone and speaker routing is deferred to round two.
 - Drag over the actual notch to reveal Drop here. Active progress survives transient volume, charging and brightness overlays and ringing calls. Paused items yield the main slot and remain available by swiping down. Swipe down cycles available panels, swipe up closes, horizontal trackpad swipe changes tracks on media. Make haptics conditional on reliable trackpad interaction. Keep hover, focus, accessibility and Reduce Motion usable. The optional status shortcut is off by default.
 - Cover Now Playing, seek and source-specific commands, calendar and weather, system status events, appearance, displays and lock-screen capabilities listed in Alcove-replacement-checklist.md. Prefer supported OS APIs. Verify actual availability and report gaps for global media, lock screen, privacy-sensitive and hardware-specific features. Keep local transfer independent of those integrations.
+
+## Current delivery decisions
+
+- Live camera is required alongside Take Photo. The paired Samsung must appear as a selectable camera in Mac apps. Verify live video in a camera consumer and release the phone camera and stream when use ends.
+- Defer live camera and configurable Siri and Shortcuts actions to a later build. Drop the Mac widget from the delivery scope.
+- The owner confirmed simultaneous phone and Mac music works.
+- Finish feature work first. The owner will specify a major refactor near the end. After that refactor, finish onboarding and permissions polish, measure daily battery life, and verify signing, installation, updates and release.
 
 ## Task tree and verification
 
@@ -45,6 +52,21 @@ Start with the two native builds, authenticated Wi-Fi link and composable featur
 - Keep radio/power changes made for tests temporary. The Samsung’s power manager recognized the USB cable as an AC power source during these tests. Restore the original screen timeout and keep-awake value after physical verification.
 
 - Keep the resting panel aligned to the exact physical cutout and add only a 2-point pointer target below it. The notch is black. Keep the phone controls as a flat page and show the battery percentage in the expanded right shoulder. A running phone ring changes that same control to Stop ringing. The phone reports when its ring starts, stops or times out.
+
+## Mac notch acceptance
+
+- Open from the center of the cutout. The shell holds its top and center throughout the transition. Controls keep their proportions and position as the shell reveals them.
+- Swiping down advances once, swiping up collapses and stays collapsed until the pointer leaves, and reentry during closing returns to the open state. Side swipes skip tracks on the player. Reduce Motion shows the same states without intermediate sizing.
+- Play, pause, seek, and skip are usable from the notch. The main controls stay centered as player-specific actions appear. Ordinary volume and brightness updates stay quiet on the trackpad. When system-key replacement is approved and supported, each keypress shows one overlay.
+- Review the feel on the physical Mac before making these behaviors and controls a shared design system. Use the approved system for subsequent feature parity.
+
+## Mac integration
+
+- The first launch welcomes the user into a working Mac notch. The handwritten greeting ends with a heart. Pairing is an explicit choice in onboarding or Phone settings. An unpaired Mac leaves the companion listener stopped.
+- The full app uses the approved contour, proportions, scrub rails and motion primitives. Idle and Now Playing are local features. Production playback comes from a real source. A brief title strip acknowledges a newly playing item and returns to the compact music view.
+- Trackpad feedback depends on current contact evidence. Hover and accepted drop have distinct pulses. System feedback, Caps Lock, lock status and Keep Awake have independent settings with work scoped to each feature.
+- The source-built MediaRemoteAdapter is the primary event-driven Now Playing source. Route controls to the same selected session and advertise only source-supported capabilities. Keep media keys as a consent-based fallback and Music/Spotify adapters as optional enrichment. Interpolate elapsed time locally, bound artwork and stream records, and stop the helper on disable, sleep and shutdown. Do not fabricate missing metadata or state. Verify lock-screen coverage separately.
+- Verify that a fresh unpaired Mac can open and swipe the notch without starting a phone listener. Validate that an opted-in companion uses the existing authenticated link, Android Share and Finder paths. On actual hardware check haptics and media key permissions. Verify the paired phone, BLE, call routing, and battery costs separately.
 
 ## Engineering boundaries
 

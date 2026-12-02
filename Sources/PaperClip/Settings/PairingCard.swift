@@ -3,47 +3,72 @@ import SwiftUI
 
 struct PairingCard: View {
     @ObservedObject var link: MacLink
+    @ViewState private var copied = false
 
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(alignment: .leading, spacing: 0) {
             if let url = link.pairingURL, let image = Self.image(for: url) {
-                Image(decorative: image, scale: 1)
-                    .interpolation(.none)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 184, height: 184)
-                    .padding(12)
-                    .background(.white, in: RoundedRectangle(cornerRadius: 13))
-                    .accessibilityLabel("Pairing QR code")
-                HStack {
-                    Button("Copy Pairing Code") {
-                        NSPasteboard.general.clearContents()
-                        let item = NSPasteboardItem()
-                        item.setString(url.absoluteString, forType: .string)
-                        item.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
-                        NSPasteboard.general.writeObjects([item])
+                HStack(alignment: .center, spacing: 22) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("Scan with PaperClip")
+                            .font(.headline)
+                        Text("Connect both devices to the same Wi‑Fi or hotspot. Open PaperClip on your Android phone and scan this code.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button(copied ? "Code Copied" : "Copy Pairing Code") {
+                            copy(url)
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Image(decorative: image, scale: 1)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 152, height: 152)
+                        .padding(12)
+                        .background(.white, in: RoundedRectangle(cornerRadius: 12))
+                        .accessibilityLabel("Pairing QR code")
+                }
+                .padding(16)
+                SettingsRule()
+                SettingsRow("Code refreshes every 3 minutes") {
                     Button("New Code") { link.refreshPairingCode() }
+                    cancelButton
                 }
             } else {
-                ProgressView("Preparing a local pairing code")
-                    .padding(32)
+                if let error = link.statusMessage {
+                    SettingsRow("Pairing code unavailable", detail: error, symbol: "wifi.exclamationmark") {
+                        Button("Try Again") {
+                            link.checkNow()
+                            link.refreshPairingCode()
+                        }
+                    }
+                } else {
+                    ProgressView("Preparing pairing code…")
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                SettingsRule()
+                SettingsRow("Pairing") {
+                    cancelButton
+                }
             }
-            Text("Open PaperClip on your Android phone and scan this code. Connect both devices to the same Wi‑Fi or hotspot first.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 350)
         }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 12)
-        .onAppear { link.setPairingVisible(true) }
-        .onDisappear { link.setPairingVisible(false) }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
-            if (note.object as? NSWindow)?.identifier?.rawValue == "paperclip.settings" {
-                link.setPairingVisible(false)
-            }
-        }
+        .onChange(of: link.pairingURL) { _, _ in copied = false }
+    }
+
+    private var cancelButton: some View {
+        Button("Cancel Pairing") { link.setPairingVisible(false) }
+    }
+
+    private func copy(_ url: URL) {
+        NSPasteboard.general.clearContents()
+        let item = NSPasteboardItem()
+        item.setString(url.absoluteString, forType: .string)
+        item.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
+        copied = NSPasteboard.general.writeObjects([item])
     }
 
     private static let context = CIContext()

@@ -5,29 +5,22 @@ struct DialPhone: View {
     @ViewState private var number = ""
 
     var body: some View {
-        Section {
-            LabeledContent("Phone number") {
-                TextField("Phone number", text: $number, prompt: Text("Enter a number"))
-                    .labelsHidden()
+        SettingsPanel("Calls") {
+            SettingsRow("Dial from your phone", detail: "Open the notification on Android, then confirm the call in its dialer.", symbol: "phone") { EmptyView() }
+            SettingsRule()
+            HStack(spacing: 10) {
+                TextField("Phone number", text: $number, prompt: Text("Phone number"))
                     .textFieldStyle(.roundedBorder)
-                    .frame(maxWidth: 210)
+                    .frame(maxWidth: .infinity)
+                Button("Send to Dialer") {
+                    if let destination = PhoneDialNumber(number) { model.preparePhoneDial(destination) }
+                }
+                .fixedSize()
+                .disabled(PhoneDialNumber(number) == nil || model.link.route != .wifi)
             }
-            Button("Open Dialer on Phone") {
-                if let digits = normalizedNumber { model.post(["type": "dial", "number": digits]) }
-            }
-            .disabled(normalizedNumber == nil || !model.link.isConnected)
-        } header: {
-            Text("Call from your phone")
-        } footer: {
-            Text("Android asks you to confirm the call in its dialer.")
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
         }
     }
 
-    private var normalizedNumber: String? {
-        let value = number.filter { ![" ", "(", ")", "-", "."].contains($0) }
-        let digits = value.first == "+" ? value.dropFirst() : value[...]
-        guard (2...20).contains(digits.count),
-              digits.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
-        return value
-    }
 }

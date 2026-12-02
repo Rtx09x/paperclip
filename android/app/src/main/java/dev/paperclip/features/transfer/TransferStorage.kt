@@ -68,15 +68,19 @@ internal class TransferStorage(private val context: Context) {
             count <= (directory.usableSpace - FREE_SPACE_RESERVE).coerceAtLeast(0)
 
     @Synchronized
-    fun append(id: String, offset: Long, data: ByteArray, count: Int = data.size) {
-        val file = stage(id)
+    fun append(id: String, offset: Long, data: ByteArray) {
+        RandomAccessFile(stage(id), "rw").use { file ->
+            file.seek(offset)
+            appendStaged(file, offset, data, data.size)
+        }
+    }
+
+    @Synchronized
+    private fun appendStaged(file: RandomAccessFile, offset: Long, data: ByteArray, count: Int) {
         if (file.length() != offset) throw IOException("The partial file changed")
         if (!canStage(count.toLong())) throw IOException("There is insufficient space to stage this file")
         try {
-            RandomAccessFile(file, "rw").use {
-                it.seek(offset)
-                it.write(data, 0, count)
-            }
+            file.write(data, 0, count)
         } finally {
             stagedBytes += file.length() - offset
         }
@@ -98,23 +102,25 @@ internal class TransferStorage(private val context: Context) {
         require(uri.scheme == "content") { "This file must be shared using a content URI" }
         val name = uriName(uri)
         val md = MessageDigest.getInstance("SHA-256")
-        val buffer = ByteArray(FILE_CHUNK_SIZE)
+        val buffer = ByteArray(512 * 1024)
         var offset = 0L
-        append(id, 0, byteArrayOf())
         val input = resolver.openInputStream(uri) ?: throw IOException("This file could not be opened")
         input.use {
-            while (true) {
-                if (canceled()) throw IOException("Transfer was canceled")
-                val count = it.read(buffer)
-                if (count < 0) break
-                if (count == 0) continue
-                if (offset + count > MAX_FILE_SIZE) throw IOException("This file exceeds the 16 GiB transfer limit")
-                append(id, offset, buffer, count)
-                md.update(buffer, 0, count)
-                offset += count
+            RandomAccessFile(stage(id), "rw").use { staged ->
+                if (staged.length() != 0L) throw IOException("The partial file changed")
+                while (true) {
+                    if (canceled()) throw IOException("Transfer was canceled")
+                    val count = it.read(buffer)
+                    if (count < 0) break
+                    if (count == 0) continue
+                    if (offset + count > MAX_FILE_SIZE) throw IOException("This file exceeds the 16 GiB transfer limit")
+                    appendStaged(staged, offset, buffer, count)
+                    md.update(buffer, 0, count)
+                    offset += count
+                }
+                staged.fd.sync()
             }
         }
-        RandomAccessFile(stage(id), "rw").use { it.fd.sync() }
         return PreparedFile(name, offset, md.digest().hex())
     }
 
@@ -172,6 +178,10 @@ internal class TransferStorage(private val context: Context) {
             }
         }
         if (canceled()) throw IOException("Transfer was interrupted")
+        // Keep the destination hidden until the exact bytes supplied to its provider
+        // match the sender's length and digest. Read the staging file only once.
+        var copied = 0L
+        val digest = MessageDigest.getInstance("SHA-256")
         resolver.openOutputStream(plan.uri, "wt")?.use { output ->
             stage(plan.id).inputStream().buffered().use { input ->
                 val buffer = ByteArray(FILE_CHUNK_SIZE)
@@ -179,10 +189,16 @@ internal class TransferStorage(private val context: Context) {
                     if (canceled()) throw IOException("Transfer was interrupted")
                     val count = input.read(buffer)
                     if (count < 0) break
+                    copied += count
+                    if (copied > plan.size) throw IOException("The file did not pass its integrity check")
                     output.write(buffer, 0, count)
+                    digest.update(buffer, 0, count)
                 }
             }
         } ?: throw IOException("The destination file could not be opened")
+        if (copied != plan.size || digest.digest().hex() != plan.sha256) {
+            throw IOException("The file did not pass its integrity check")
+        }
         return null
     }
 

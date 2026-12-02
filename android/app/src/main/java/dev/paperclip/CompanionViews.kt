@@ -7,22 +7,22 @@ import android.graphics.Color
 import android.graphics.ColorFilter
 import android.graphics.Paint
 import android.graphics.PixelFormat
-import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
-import android.os.Build
-import android.text.SpannableString
-import android.text.Spanned
-import android.text.TextUtils
-import android.text.style.ImageSpan
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
-import android.widget.Button
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.Switch
 import android.widget.TextView
+import com.google.android.material.R as MaterialR
+import com.google.android.material.button.MaterialButton
+import com.google.android.material.color.MaterialColors
+import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.shape.MaterialShapeDrawable
+import com.google.android.material.shape.ShapeAppearanceModel
+import com.google.android.material.textview.MaterialTextView
 import androidx.core.graphics.ColorUtils
 import androidx.core.graphics.PathParser
 
@@ -30,17 +30,24 @@ internal class CompanionViews(private val activity: MainActivity) {
     val dark = activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
         Configuration.UI_MODE_NIGHT_YES
 
-    val canvas = activity.getColor(R.color.companion_canvas)
-    val nav = ColorUtils.blendARGB(canvas, activity.getColor(R.color.companion_nav), .72f)
-    val ink = activity.getColor(R.color.companion_ink)
-    val muted = activity.getColor(R.color.companion_muted)
-    val divider = activity.getColor(R.color.companion_divider)
-    val accent = activity.getColor(R.color.companion_accent)
-    val onAccent = activity.getColor(R.color.companion_on_accent)
-    val tint = activity.getColor(R.color.companion_tint)
-    val lift = ColorUtils.blendARGB(canvas, tint, if (dark) .64f else .55f)
-    val danger = Color.parseColor(if (dark) "#F2B8B5" else "#A3312E")
+    val canvas = color(MaterialR.attr.colorSurface)
+    val nav = color(MaterialR.attr.colorSurfaceContainer)
+    val ink = color(MaterialR.attr.colorOnSurface)
+    val muted = color(MaterialR.attr.colorOnSurfaceVariant)
+    val divider = color(MaterialR.attr.colorOutlineVariant)
+    val accent = color(androidx.appcompat.R.attr.colorPrimary)
+    val tint = color(MaterialR.attr.colorSecondaryContainer)
+    val lift = color(MaterialR.attr.colorSurfaceContainerLow)
+    val danger = color(androidx.appcompat.R.attr.colorError)
+    private val onTint = color(MaterialR.attr.colorOnSecondaryContainer)
     private val press = ColorUtils.setAlphaComponent(ink, 27)
+
+    private fun color(attribute: Int): Int = MaterialColors.getColor(activity, attribute, Color.TRANSPARENT)
+
+    private fun appearance(attribute: Int): Int = TypedValue().let { value ->
+        activity.theme.resolveAttribute(attribute, value, true)
+        value.resourceId
+    }
 
     fun column(gap: Int = 0): LinearLayout = LinearLayout(activity).apply {
         orientation = LinearLayout.VERTICAL
@@ -60,25 +67,32 @@ internal class CompanionViews(private val activity: MainActivity) {
 
     fun hero(gap: Int = 12): LinearLayout = column(gap).apply {
         setPaddingRelative(dp(22), dp(22), dp(22), dp(22))
-        background = shape(lift, 27)
+        background = shape(lift, 28)
+    }
+
+    fun panel(gap: Int = 0, padding: Int = 16): LinearLayout = column(gap).apply {
+        setPaddingRelative(dp(padding), dp(padding), dp(padding), dp(padding))
+        background = shape(nav, 22)
     }
 
     fun text(content: CharSequence, size: Float = 15f, color: Int = ink, weight: Boolean = false): TextView =
-        TextView(activity).apply {
+        MaterialTextView(activity).apply {
+            setTextAppearance(appearance(
+                if (weight) MaterialR.attr.textAppearanceTitleSmall else MaterialR.attr.textAppearanceBodyMedium,
+            ))
             text = content
             textSize = size
             setTextColor(color)
-            typeface = Typeface.create(if (weight) "sans-serif-medium" else "sans-serif", Typeface.NORMAL)
             includeFontPadding = false
         }
 
-    fun title(content: String): TextView = text(content, 30f).apply {
-        typeface = Typeface.create("sans-serif", Typeface.NORMAL)
-        letterSpacing = -0.025f
+    fun title(content: String): TextView = text(content, 28f).apply {
+        setTextAppearance(appearance(MaterialR.attr.textAppearanceHeadlineSmall))
+        setTextColor(ink)
         isAccessibilityHeading = true
     }
 
-    fun section(content: String): TextView = text(content, 14f, accent, true).apply {
+    fun section(content: String): TextView = text(content, 14f, muted, true).apply {
         isAccessibilityHeading = true
         setPaddingRelative(0, dp(8), 0, dp(6))
     }
@@ -106,66 +120,37 @@ internal class CompanionViews(private val activity: MainActivity) {
         enabled: Boolean = true,
         icon: CompanionIcon? = null,
         click: () -> Unit,
-    ): Button = Button(activity).apply {
+    ): MaterialButton = MaterialButton(activity, null,
+        if (filled) MaterialR.attr.materialButtonStyle else androidx.appcompat.R.attr.borderlessButtonStyle,
+    ).apply {
         text = content
-        gravity = Gravity.CENTER
-        textSize = if (filled) 15f else 14f
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        isAllCaps = false
-        letterSpacing = 0f
         isEnabled = enabled
         minHeight = dp(if (filled) 52 else 48)
         minimumHeight = minHeight
-        minWidth = 0
-        minimumWidth = 0
-        stateListAnimator = null
-        setPaddingRelative(dp(16), dp(8), dp(16), dp(8))
-        val foreground = if (filled) onAccent else accent
-        setTextColor(foreground)
-        if (!enabled) alpha = 0.45f
         if (icon != null) {
-            val drawable = StrokeIcon(icon, foreground).apply { setBounds(0, 0, dp(19), dp(19)) }
-            val alignment = if (Build.VERSION.SDK_INT >= 29) ImageSpan.ALIGN_CENTER else ImageSpan.ALIGN_BOTTOM
-            text = SpannableString("\uFFFC  $content").apply {
-                setSpan(ImageSpan(drawable, alignment), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            }
-            contentDescription = content
+            this.icon = glyph(icon)
+            iconSize = dp(20)
+            iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
         }
-        background = ripple(if (filled) accent else Color.TRANSPARENT, 26, if (filled) 0x30FFFFFF else press)
         setOnClickListener { click() }
     }
 
-    fun navigation(content: String, glyph: CompanionIcon, selected: Boolean, click: () -> Unit): LinearLayout =
-        column(4).apply {
-            gravity = Gravity.CENTER
-            minimumHeight = dp(61)
-            setPadding(0, dp(4), 0, dp(4))
-            contentDescription = content
-            isSelected = selected
-            wireClick(this, true, 18, click)
-            val iconColor = if (selected) accent else muted
-            val indicator = row().apply {
-                gravity = Gravity.CENTER
-                if (selected) background = shape(tint, 18)
-                addView(icon(glyph, iconColor), LinearLayout.LayoutParams(dp(22), dp(22)))
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-            }
-            addView(indicator, LinearLayout.LayoutParams(dp(52), dp(29)))
-            addView(text(content, 12f, iconColor, selected).apply {
-                gravity = Gravity.CENTER
-                isSingleLine = true
-                ellipsize = TextUtils.TruncateAt.END
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            })
-        }
-
-    fun iconButton(glyph: CompanionIcon, description: String, click: () -> Unit): LinearLayout =
-        row().apply {
-            gravity = Gravity.CENTER
+    fun iconButton(glyph: CompanionIcon, description: String, emphasized: Boolean = false, click: () -> Unit): MaterialButton =
+        MaterialButton(activity, null,
+            if (emphasized) MaterialR.attr.materialButtonStyle else androidx.appcompat.R.attr.borderlessButtonStyle,
+        ).apply {
             contentDescription = description
-            addView(icon(glyph), LinearLayout.LayoutParams(dp(23), dp(23)))
+            icon = this@CompanionViews.glyph(glyph)
+            iconSize = dp(22)
+            iconPadding = 0
+            iconGravity = MaterialButton.ICON_GRAVITY_TEXT_START
+            insetTop = 0
+            insetBottom = 0
+            setPadding(0, 0, 0, 0)
             layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
-            wireClick(this, true, 24, click)
+            minWidth = 0
+            minHeight = 0
+            setOnClickListener { click() }
         }
 
     fun listItem(
@@ -178,7 +163,14 @@ internal class CompanionViews(private val activity: MainActivity) {
     ): LinearLayout = row(14).apply {
         minimumHeight = dp(56)
         setPaddingRelative(dp(3), dp(9), dp(10), dp(9))
-        glyph?.let { addView(icon(it, if (destructive) danger else muted), LinearLayout.LayoutParams(dp(23), dp(23))) }
+        glyph?.let {
+            addView(row().apply {
+                gravity = Gravity.CENTER
+                background = shape(tint, 12)
+                addView(icon(it, if (destructive) danger else onTint), LinearLayout.LayoutParams(dp(20), dp(20)))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            }, LinearLayout.LayoutParams(dp(38), dp(38)))
+        }
         val copy = column(4).apply {
             addView(text(title, 16f, if (destructive) danger else ink))
             detail?.takeUnless(String::isBlank)?.let { addView(note(it)) }
@@ -198,23 +190,12 @@ internal class CompanionViews(private val activity: MainActivity) {
             detail?.let { addView(note(it)) }
         }
         addView(copy, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        val thumb = ColorStateList(
-            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-            intArrayOf(accent, ColorUtils.blendARGB(canvas, muted, .72f)),
-        )
-        val track = ColorStateList(
-            arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-            intArrayOf(tint, divider),
-        )
-        val switch = Switch(activity).apply {
+        val switch = MaterialSwitch(activity).apply {
             contentDescription = listOfNotNull(title, detail).joinToString(". ")
-            thumbTintList = thumb
-            trackTintList = track
             minHeight = dp(48)
             isChecked = checked
             setOnCheckedChangeListener { _, value -> change(value) }
         }
-        copy.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         background = ripple(Color.TRANSPARENT, 14, press)
         setOnClickListener { switch.isChecked = !switch.isChecked }
         isFocusable = false
@@ -225,13 +206,13 @@ internal class CompanionViews(private val activity: MainActivity) {
     fun badge(glyph: CompanionIcon): LinearLayout = row().apply {
         gravity = Gravity.CENTER
         background = shape(tint, 19)
-        addView(icon(glyph, accent), LinearLayout.LayoutParams(dp(30), dp(30)))
+        addView(icon(glyph, onTint), LinearLayout.LayoutParams(dp(30), dp(30)))
         layoutParams = LinearLayout.LayoutParams(dp(59), dp(59))
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
     }
 
     fun icon(glyph: CompanionIcon, color: Int = ink): ImageView = ImageView(activity).apply {
-        setImageDrawable(StrokeIcon(glyph, color))
+        setImageDrawable(this@CompanionViews.glyph(glyph, color))
         scaleType = ImageView.ScaleType.FIT_CENTER
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
     }
@@ -240,10 +221,12 @@ internal class CompanionViews(private val activity: MainActivity) {
         children.forEach { addView(it, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)) }
     }
 
-    fun shape(fill: Int, radius: Int): GradientDrawable = GradientDrawable().apply {
-        cornerRadius = dp(radius).toFloat()
-        setColor(fill)
-    }
+    fun glyph(icon: CompanionIcon, color: Int = ink): Drawable = StrokeIcon(icon, color)
+
+    fun shape(fill: Int, radius: Int): MaterialShapeDrawable =
+        MaterialShapeDrawable(ShapeAppearanceModel.builder().setAllCornerSizes(dp(radius).toFloat()).build()).apply {
+            fillColor = ColorStateList.valueOf(fill)
+        }
 
     fun dp(value: Int): Int = (value * activity.resources.displayMetrics.density + 0.5f).toInt()
 
@@ -274,14 +257,23 @@ internal enum class CompanionIcon(val path: String) {
     CLOSE("M6 6l12 12M18 6 6 18"),
     CHEVRON("m9 6 6 6-6 6"),
     QR("M3 9V3h6 M15 3h6v6 M21 15v6h-6 M9 21H3v-6 M7 7h3v3H7z M14 7h3v3h-3z M7 14h3v3H7z M14 14h3v3h-3z"),
-    BATTERY("M4 8h15v8H4z M21 10v4 M7 10.5h5"),
+    CAMERA("M5 7h3l2-3h4l2 3h3a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2z M16 13a4 4 0 1 1-8 0 4 4 0 0 1 8 0z"),
+    BATTERY("M4.5 7.5h13a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2z M22 10v4 M5 12h9"),
+    BATTERY_CHARGING("M4.5 7.5h13a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2z M22 10v4 m-11-5-2 3h4l-2 3"),
+    PLAY("M9 5v14l11-7z"),
+    PAUSE("M9 5v14 M15 5v14"),
+    PREVIOUS("M7 6v12 M18 6 9 12l9 6z"),
+    NEXT("M17 6v12 M6 6l9 6-9 6z"),
+    BLUETOOTH("M6 17 17 6l-5-4v20l5-4L6 7"),
+    MUSIC("M10 18V6l10-2v12 M10 18a3 2 0 1 1-6 0a3 2 0 1 1 6 0 M20 16a3 2 0 1 1-6 0a3 2 0 1 1 6 0"),
     NOTE("M6 4h8l4 4v12H6z M14 4v5h4 M9 13h6 M9 16h4"),
 }
 
-private class StrokeIcon(icon: CompanionIcon, color: Int) : Drawable() {
+private class StrokeIcon(icon: CompanionIcon, private val baseColor: Int) : Drawable() {
+    private var tint: ColorStateList? = null
     private val path = PathParser.createPathFromPathData(icon.path)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        this.color = color
+        color = baseColor
         style = Paint.Style.STROKE
         strokeWidth = 1.65f
         strokeCap = Paint.Cap.ROUND
@@ -295,6 +287,21 @@ private class StrokeIcon(icon: CompanionIcon, color: Int) : Drawable() {
         canvas.scale(scale, scale)
         path?.let { canvas.drawPath(it, paint) }
         canvas.restoreToCount(state)
+    }
+
+    override fun isStateful(): Boolean = tint?.isStateful == true
+
+    override fun setTintList(tint: ColorStateList?) {
+        this.tint = tint
+        onStateChange(state)
+    }
+
+    override fun onStateChange(state: IntArray): Boolean {
+        val color = tint?.getColorForState(state, baseColor) ?: baseColor
+        if (paint.color == color) return false
+        paint.color = color
+        invalidateSelf()
+        return true
     }
 
     override fun setAlpha(alpha: Int) { paint.alpha = alpha }

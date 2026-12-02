@@ -2,7 +2,6 @@ import AppKit
 import Combine
 import Foundation
 import ServiceManagement
-import UniformTypeIdentifiers
 
 @MainActor
 final class CompanionModel: ObservableObject {
@@ -10,11 +9,12 @@ final class CompanionModel: ObservableObject {
     let preferences = Preferences()
     let system = SystemActivities()
     let weather = WeatherStore()
-    let handsFree = HandsFreeAudio()
     let notices = PhoneNotifications()
     let ringSound = FindSound()
     let ringtone = FindSound()
     let clipboard = ClipboardSync()
+    let walkAwayLock = WalkAwayLock()
+    private let phonePhoto = PhonePhotoRequest()
     lazy var transfers = FileTransfers { [weak self] message, completion in
         if self?.link.send(message, completion: completion) != true { completion(false) }
     }
@@ -23,6 +23,7 @@ final class CompanionModel: ObservableObject {
     @Published var phoneBattery: Int?
     @Published var phoneCharging = false
     @Published var phoneMedia: NotchMedia?
+    var silencedCallID: String?
     @Published var call: NotchCall?
     @Published var knownNotificationApps: [String: String] = [:]
     @Published var feedback: String?
@@ -39,7 +40,8 @@ final class CompanionModel: ObservableObject {
 
     var snapshotChanged: () -> Void = {}
     var callPresentationAvailable: () -> Bool = { false }
-    private var appliedMedia: Bool?
+    var appliedMedia: Bool?
+    var bluetoothMediaArtwork = BluetoothMediaArtwork()
     private var cancellables = Set<AnyCancellable>()
 
     init() {
@@ -61,14 +63,35 @@ final class CompanionModel: ObservableObject {
                 completion()
             }
         }
+        link.onProximitySample = { [weak self] strength in self?.walkAwayLock.receive(strength) }
+        link.onProximityEnded = { [weak self] in self?.walkAwayLock.resetSignal() }
+        walkAwayLock.onChange = { [weak self] in
+            guard let self else { return }
+            self.link.setProximityEnabled(self.walkAwayLock.shouldSample)
+        }
         link.onConnectionChanged = { [weak self] connected in self?.connectionChanged(connected) }
-        ringSound.onStopped = { [weak self] in self?.ringingLocally = false }
+        phonePhoto.copyPhoto = { [weak self] url in self?.clipboard.copyCapturedPhoto(url) }
+        phonePhoto.copyBluetoothPhoto = { [weak self] data in self?.clipboard.copyCapturedPhoto(data) }
+        transfers.onPhotoOffer = { [weak self] id, request in self?.phonePhoto.claim(transferID: id, requestID: request) }
+        transfers.onIncomingFinished = { [weak self] item in self?.phonePhoto.finish(item) }
+        ringSound.onStopped = { [weak self] in
+            guard let self, self.ringingLocally else { return }
+            self.ringingLocally = false
+            self.notices.remove("localRing")
+            self.post(["type": "ringState", "active": false], reportFailure: false)
+        }
         notices.callAction = { [weak self] id, action in self?.callAction(id: id, action: action) }
         notices.send = { [weak self] message in self?.post(message) }
 
         $notchPreferences.dropFirst().sink { [weak self] preferences in
             UserDefaults.standard.set(try? JSONEncoder().encode(preferences), forKey: "notchPreferences")
-            Task { @MainActor [weak self] in self?.snapshotChanged() }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.refreshMacMediaObservation()
+                self.refreshCalendarObservation()
+                self.updateNotchSystemFeedback()
+                self.snapshotChanged()
+            }
         }.store(in: &cancellables)
 
         for publisher in [transfers.objectWillChange, link.objectWillChange, system.objectWillChange,
@@ -80,33 +103,48 @@ final class CompanionModel: ObservableObject {
         preferences.objectWillChange.sink { [weak self] _ in
             Task { @MainActor [weak self] in self?.applyPreferences() }
         }.store(in: &cancellables)
+        link.$peerName.removeDuplicates().dropFirst().sink { [weak self] _ in
+            Task { @MainActor [weak self] in self?.applyPreferences() }
+        }.store(in: &cancellables)
     }
 
     func start() {
         configureSystem()
         applyPreferences()
+        link.setProximityEnabled(walkAwayLock.shouldSample)
+        system.start()
         link.start()
     }
 
     func stop() {
+        phonePhoto.clear()
+        weather.setCalendarVisible(false)
+        weather.setLockScreenVisible(false)
+        walkAwayLock.stop()
         system.stop()
-        handsFree.disconnect()
         link.stop()
+        transfers.setPaired(false)
         ringSound.stop()
         ringtone.stop()
     }
 
     func unpair() {
         guard link.unpair() else { return }
+        walkAwayLock.forgetPhone()
+        phonePhoto.clear()
+        transfers.setPaired(false)
         transfers.resetPeer()
-        notices.clear()
+        notices.clearPeer()
         preferences.phoneName = ""
+        preferences.mutedApps = []
         knownNotificationApps = [:]
         phoneBattery = nil
         phoneCharging = false
         phoneMedia = nil
         if let call { notices.remove("call.\(call.id)") }
+        silencedCallID = nil
         call = nil
+        ringtone.stop()
         refreshAudioObservation()
     }
 
@@ -123,71 +161,47 @@ final class CompanionModel: ObservableObject {
         launchAtLogin = SMAppService.mainApp.status == .enabled
     }
 
+    func setCalendarAlerts(_ enabled: Bool) {
+        preferences.calendarAlerts = enabled
+        if enabled { notices.askPermission() }
+    }
+
     @discardableResult
     func post(_ message: [String: Any], reportFailure: Bool = true) -> Bool {
         let accepted = link.send(message)
-        if reportFailure && !accepted { feedback = "Your phone is unreachable. Check the connection and try again." }
+        if reportFailure && accepted {
+            feedback = nil
+        } else if reportFailure {
+            if link.route == .bluetooth, let type = message["type"] as? String, !link.canSend(type: type) {
+                feedback = "Connect your phone over Wi‑Fi to use this action."
+            } else if link.isConnected {
+                feedback = "PaperClip couldn’t send the request. Try again."
+            } else {
+                link.checkNow()
+                feedback = "PaperClip is waiting for your phone to connect. Try again when it’s reachable."
+            }
+        }
         return accepted
     }
 
-    func showLinkPrompt() {
-        let alert = NSAlert()
-        alert.messageText = "Open a link on your phone"
-        alert.informativeText = "The link will open on your paired phone when Android allows it."
-        alert.addButton(withTitle: "Send Link")
-        alert.addButton(withTitle: "Cancel")
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
-        field.placeholderString = "https://"
-        if let value = NSPasteboard.general.string(forType: .string), Self.webURL(value) != nil {
-            field.stringValue = value
-        }
-        alert.accessoryView = field
-        alert.window.initialFirstResponder = field
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        guard let url = Self.webURL(field.stringValue) else {
-            feedback = "Enter a complete web address that starts with https:// or http://."
+    func sendClipboardNow() {
+        guard let item = clipboard.currentItem(explicit: true) else {
+            feedback = "Copy text or a smaller image, then try again."
             return
         }
-        post(["type": "link", "url": url.absoluteString])
+        post(item)
     }
 
-    func chooseFiles() {
-        let panel = NSOpenPanel()
-        panel.message = "Select files to send to your phone."
-        panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = true
-        panel.prompt = "Send"
-        NSApp.activate(ignoringOtherApps: true)
-        panel.begin { [weak self] response in
-            if response == .OK { self?.transfers.offer(panel.urls) }
-        }
+    func requestPhonePhoto() -> Bool {
+        let id = phonePhoto.begin()
+        if post(["type": "photoRequest", "requestId": id]) { return true }
+        phonePhoto.clear()
+        return false
     }
 
-    func chooseDestination() {
-        let panel = NSOpenPanel()
-        panel.message = "Choose a folder for files from your phone."
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.canCreateDirectories = true
-        panel.directoryURL = transfers.destination
-        panel.prompt = "Choose"
-        panel.begin { [weak self] response in
-            if response == .OK, let url = panel.url { self?.transfers.destination = url }
-        }
-    }
-
-    func chooseSound(call: Bool) {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.audio]
-        panel.canChooseDirectories = false
-        panel.prompt = "Choose Sound"
-        panel.begin { [weak self] response in
-            guard response == .OK, let path = panel.url?.path else { return }
-            if call { self?.preferences.ringtonePath = path }
-            else { self?.preferences.findSoundPath = path }
-        }
+    @discardableResult
+    func preparePhoneDial(_ number: PhoneDialNumber, reportFailure: Bool = true) -> Bool {
+        post(["type": "dial", "number": number.value], reportFailure: reportFailure)
     }
 
     @discardableResult
@@ -196,9 +210,13 @@ final class CompanionModel: ObservableObject {
             stopLocalRing()
             return true
         }
-        let start = !phoneRinging
-        guard post(["type": start ? "ring" : "stopRing"]) else { return false }
-        setPhoneRinging(start)
+        return setPhoneRing(!phoneRinging)
+    }
+
+    @discardableResult
+    func setPhoneRing(_ active: Bool, reportFailure: Bool = true) -> Bool {
+        guard post(["type": active ? "ring" : "stopRing"], reportFailure: reportFailure) else { return false }
+        setPhoneRinging(active)
         return true
     }
 
@@ -219,7 +237,13 @@ final class CompanionModel: ObservableObject {
 
     func callAction(id: String, action: String) {
         guard call?.id == id else { return }
-        if action == "silence" { ringtone.stop() }
+        if action == "silence", call?.state == .ringing {
+            silencedCallID = id
+            ringtone.stop()
+            notices.remove("call.\(id)")
+            snapshotChanged()
+            return
+        }
         guard call?.actions.contains(action) == true else { return }
         post(["type": "callCommand", "id": id, "action": action])
     }
@@ -229,6 +253,7 @@ final class CompanionModel: ObservableObject {
         if connected {
             feedback = nil
             post(["type": "ping", "id": UUID().uuidString], reportFailure: false)
+            post(["type": "callRefresh", "id": call?.id ?? ""], reportFailure: false)
             sendPower()
             sendMedia()
             if preferences.media { post(["type": "mediaRequest"], reportFailure: false) }
@@ -236,43 +261,16 @@ final class CompanionModel: ObservableObject {
             setPhoneRinging(false)
             phoneMedia = nil
             if let call { notices.remove("call.\(call.id)") }
-            call = nil
+            if call?.state == .ringing { call = nil }
             refreshAudioObservation()
-            handsFree.disconnect()
             ringtone.stop()
             stopLocalRing()
         }
         refreshClipboard()
     }
 
-    private func applyPreferences() {
-        link.setBluetoothEnabled(preferences.bluetooth)
-        handsFree.setEnabled(preferences.handsFreeAudio)
-        system.setPowerEnabled(true)
-        refreshAudioObservation()
-        system.setHUDEnabled(preferences.systemFeedback)
-        system.setNativeHUDKeysEnabled(preferences.systemFeedback && preferences.replaceSystemHUDs)
-        system.setMediaEnabled(preferences.localMusic || preferences.media)
-        system.setCalendarEnabled(preferences.calendar)
-        system.setCalendarRemindersEnabled(preferences.calendar)
-        if appliedMedia != preferences.media {
-            appliedMedia = preferences.media
-            if preferences.media && link.isConnected {
-                post(["type": "mediaRequest"], reportFailure: false)
-            } else if !preferences.media {
-                phoneMedia = nil
-                sendMedia()
-            }
-        }
-        refreshClipboard()
-    }
-
-    private func refreshAudioObservation() {
-        system.setAudioEnabled(preferences.systemFeedback || preferences.localMusic || preferences.media || call?.state == .ringing)
-    }
-
     func refreshClipboard() {
-        clipboard.configure(active: preferences.clipboard && link.route == .wifi && !system.systemSleeping,
+        clipboard.configure(active: preferences.clipboard && link.canSend(type: "clipboard") && !system.systemSleeping,
                             protect: preferences.protectClipboard) { [weak self] message in
             self?.post(message, reportFailure: false)
         }
@@ -292,8 +290,10 @@ final class CompanionModel: ObservableObject {
                 }
             }
         case "ring":
-            ringSound.start(path: preferences.findSoundPath)
+            guard !ringingLocally else { return }
+            ringSound.start(path: preferences.findSoundPath, volume: preferences.findVolume)
             ringingLocally = true
+            post(["type": "ringState", "active": true], reportFailure: false)
             notices.sendPrompt(title: "Finding this Mac", body: "Open PaperClip to stop ringing.", id: "localRing")
         case "stopRing":
             stopLocalRing()
@@ -321,6 +321,11 @@ final class CompanionModel: ObservableObject {
             }
         case "callState":
             receiveCall(message)
+        case "photoResult":
+            if link.route == .bluetooth { phonePhoto.finishBluetoothPhoto(message) }
+        case "photoCanceled":
+            if let request = message["requestId"] as? String, request.utf8.count == 36,
+               let id = UUID(uuidString: request) { phonePhoto.cancel(id: id) }
         case "error":
             feedback = (message["message"] as? String).map { String($0.prefix(250)) }
         default:
@@ -334,13 +339,16 @@ final class CompanionModel: ObservableObject {
         case "ringing", "active":
             let state: NotchCall.State = message["state"] as? String == "ringing" ? .ringing : .active
             let startedAt = (message["startedAt"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) }
-            let item = NotchCall(id: id, name: message["name"] as? String,
-                                 number: message["number"] as? String, state: state,
-                                 startedAt: startedAt, actions: message["actions"] as? [String] ?? [])
+            let offeredActions = message["actions"] as? [String] ?? []
+            let allowedActions = state == .ringing ? ["answer", "decline"] : ["end"]
+            let item = NotchCall(id: id, name: message["name"] as? String, photo: (message["photo"] as? String).flatMap { $0.count <= 6200 ? Data(base64Encoded: $0) : nil },
+                                 sourceApp: message["app"] as? String, number: message["number"] as? String, state: state,
+                                 startedAt: startedAt, actions: allowedActions.filter(offeredActions.contains))
+            if let previous = call, previous.id != id { notices.remove("call.\(previous.id)") }
             if item.state == .ringing && (call?.id != id || call?.state != .ringing) {
-                if preferences.ringtonePath != nil { ringtone.start(path: preferences.ringtonePath) }
-                if !callPresentationAvailable() {
-                    notices.presentCall(item)
+                if silencedCallID != id {
+                    ringtone.start(path: preferences.ringtonePath, volume: preferences.callVolume, untilStopped: true)
+                    if !callPresentationAvailable() { notices.presentCall(item) }
                 }
             } else if state == .active {
                 ringtone.stop()
@@ -349,11 +357,11 @@ final class CompanionModel: ObservableObject {
             call = item
             refreshAudioObservation()
         case "ended":
+            if silencedCallID == id { silencedCallID = nil }
             if call?.id == id {
                 call = nil
                 refreshAudioObservation()
                 ringtone.stop()
-                handsFree.disconnect()
             }
             notices.remove("call.\(id)")
         default:
@@ -361,7 +369,17 @@ final class CompanionModel: ObservableObject {
         }
     }
 
-    private static func webURL(_ input: String) -> URL? {
+    static func selectedWebURL(_ input: String) -> URL? {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, text.utf8.count <= 8_000,
+              !text.contains(where: { $0.isWhitespace || $0.isNewline || $0 == "\\" }) else { return nil }
+        if let url = webURL(text), url.user == nil, url.password == nil { return url }
+        guard !text.contains("://"), let url = webURL("https://" + text),
+              url.host?.contains(".") == true, url.user == nil, url.password == nil else { return nil }
+        return url
+    }
+
+    static func webURL(_ input: String) -> URL? {
         guard let url = URL(string: input.trimmingCharacters(in: .whitespacesAndNewlines)),
               ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
               url.host?.isEmpty == false else { return nil }
@@ -375,6 +393,7 @@ final class CompanionModel: ObservableObject {
                           playing: message["playing"] as? Bool ?? false,
                           position: message["position"] as? Int64, duration: message["duration"] as? Int64,
                           actions: message["actions"] as? [String] ?? [], output: nil,
-                          volume: (message["volume"] as? Int).map { Double($0) / 100 }, artwork: (message["artwork"] as? String).flatMap { Data(base64Encoded: $0) })
+                          volume: (message["volume"] as? Int).map { Double($0) / 100 }, artwork: (message["artwork"] as? String).flatMap { Data(base64Encoded: $0) },
+                          sampledAt: .now, isPhone: true)
     }
 }

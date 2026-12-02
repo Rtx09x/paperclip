@@ -3,6 +3,7 @@ import SwiftUI
 @MainActor
 struct WeatherSettings: View {
     @ObservedObject var weather: WeatherStore
+    @ObservedObject var prefs: Preferences
 
     @ViewState private var query = ""
     @ViewState private var searchRequest: SearchRequest?
@@ -15,54 +16,27 @@ struct WeatherSettings: View {
     }
 
     var body: some View {
-        Section {
-            Toggle("Show current weather in Calendar", isOn: Binding(
-                get: { weather.isEnabled },
-                set: { enabled in
-                    if !enabled { clearSearch() }
-                    weather.setEnabled(enabled)
-                }
-            ))
-            if weather.isEnabled {
-                if let place = weather.place {
-                    LabeledContent("City") {
-                        HStack {
-                            Text(place.label)
-                            Button("Remove City") { weather.select(nil) }
-                        }
-                    }
-                }
-                HStack {
-                    TextField("City name", text: $query, prompt: Text("Search for a city"))
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                        .onSubmit { search() }
-                    Button("Search", action: search)
-                        .disabled(!canSearch)
-                }
-                if searchRequest != nil {
-                    ProgressView("Searching…").controlSize(.small)
-                }
-                if let status {
-                    Text(status).font(.callout).foregroundStyle(.secondary)
-                }
-                ForEach(results) { place in
-                    Button(place.label) {
-                        weather.select(place)
-                        clearSearch()
-                    }
-                    .buttonStyle(.link)
-                }
+        SettingsPage {
+            citySettings
+            SettingsPanel("Show current weather in") {
+                SettingsSwitch(
+                    "Calendar", detail: prefs.calendar ? "Show conditions on today’s date in the notch." : "Turn on Calendar in the notch to see conditions there.",
+                    symbol: "calendar", tint: .blue, isOn: $prefs.calendarWeather
+                )
+                SettingsRule()
+                SettingsSwitch(
+                    "Lock Screen", detail: LockScreenOverlay.isSupported ? "Show conditions while your Mac is locked." : "Unavailable on this version of macOS.",
+                    symbol: "lock.fill", tint: .purple, isOn: $prefs.lockScreenWeather
+                )
+                .disabled(!LockScreenOverlay.isSupported)
             }
-        } header: {
-            Text("Weather")
-        } footer: {
-            if weather.isEnabled {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("PaperClip sends your search and your chosen city’s coordinates to Open-Meteo.")
-                    Text("Conditions adapted from [Open-Meteo](https://open-meteo.com/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). City data from [GeoNames](https://www.geonames.org/).")
-                }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("PaperClip sends your city search and your chosen city’s coordinates to Open-Meteo.")
+                Text("Conditions adapted from [Open-Meteo](https://open-meteo.com/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). City data from [GeoNames](https://www.geonames.org/).")
             }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 14)
         }
         .task(id: searchRequest) { [searchRequest] in
             guard let searchRequest else { return }
@@ -77,7 +51,53 @@ struct WeatherSettings: View {
             }
             self.searchRequest = nil
         }
-        .onDisappear(perform: clearSearch)
+        .onChange(of: previewsWeather, initial: true) { _, visible in weather.setPreviewVisible(visible) }
+        .onDisappear {
+            weather.setPreviewVisible(false)
+            clearSearch()
+        }
+    }
+
+    private var citySettings: some View {
+        SettingsPanel("City") {
+            if let place = weather.place {
+                SettingsRow(place.label, detail: previewsWeather ? weather.display?.caption : nil, symbol: "mappin") {
+                    Button("Remove City") { weather.select(nil) }
+                }
+                SettingsRule()
+            }
+            SettingsRow(weather.place == nil ? "Choose a city" : "Change city") {
+                TextField("City name", text: $query, prompt: Text("City name"))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 180)
+                    .onSubmit { search() }
+                Button("Search", action: search)
+                    .disabled(!canSearch)
+            }
+            if searchRequest != nil {
+                SettingsRule()
+                ProgressView("Searching…").controlSize(.small)
+                    .modifier(SettingsRowPadding())
+            }
+            if let status {
+                SettingsRule()
+                Text(status).font(.callout).foregroundStyle(.secondary)
+                    .modifier(SettingsRowPadding())
+            }
+            ForEach(results) { place in
+                SettingsRule()
+                Button(place.label) {
+                    weather.select(place)
+                    clearSearch()
+                }
+                .buttonStyle(.link)
+                .modifier(SettingsRowPadding())
+            }
+        }
+    }
+
+    private var previewsWeather: Bool {
+        (prefs.calendar && prefs.calendarWeather) || (LockScreenOverlay.isSupported && prefs.lockScreenWeather)
     }
 
     private var trimmedQuery: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }

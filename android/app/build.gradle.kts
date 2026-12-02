@@ -13,8 +13,8 @@ android {
         applicationId = "dev.paperclip"
         minSdk = 28
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 39
+        versionName = "0.1.1"
     }
 
     compileOptions {
@@ -30,6 +30,7 @@ kotlin {
 }
 
 dependencies {
+    implementation("com.google.android.material:material:1.14.0")
     implementation("androidx.core:core:1.15.0")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 }

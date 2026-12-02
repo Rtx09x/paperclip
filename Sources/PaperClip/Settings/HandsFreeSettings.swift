@@ -6,34 +6,35 @@ struct HandsFreeSettings: View {
     @ObservedObject var prefs: Preferences
 
     var body: some View {
-        Section {
-            Toggle("Allow Bluetooth call audio on this Mac", isOn: $prefs.handsFreeAudio)
+        SettingsPanel("Call Audio") {
+            SettingsSwitch(
+                "Bluetooth call audio", detail: "Pair the phone in macOS Bluetooth settings first.",
+                symbol: "headphones", isOn: $prefs.handsFreeAudio
+            )
             if prefs.handsFreeAudio {
-                Picker("System-paired phone", selection: Binding(
-                    get: { audio.selectedGatewayID }, set: audio.selectGateway
-                )) {
-                    Text("Choose a phone").tag(nil as String?)
-                    ForEach(audio.gateways) { peer in
-                        Text(peer.name).tag(Optional(peer.id))
+                SettingsRule()
+                SettingsRow("System-paired phone", detail: description) {
+                    Picker("System-paired phone", selection: Binding(
+                        get: { audio.selectedGatewayID }, set: audio.selectGateway
+                    )) {
+                        Text("Choose a phone").tag(nil as String?)
+                        ForEach(audio.gateways) { peer in
+                            Text(peer.name).tag(Optional(peer.id))
+                        }
                     }
+                    .labelsHidden()
+                    .fixedSize()
+                    Button("Refresh") { audio.refreshGateways() }
+                        .accessibilityLabel("Refresh paired devices")
                 }
-                Button("Refresh Paired Devices") { audio.refreshGateways() }
                 if model.call?.state == .active {
-                    HStack {
+                    SettingsRule()
+                    SettingsRow("Route active call") {
                         Button("Route to Mac") { audio.routeToMac() }
                             .disabled(audio.selectedGatewayID == nil)
                         Button("Route to Phone") { audio.routeToPhone() }
                     }
                 }
-                if let description {
-                    Text(description).font(.callout).foregroundStyle(.secondary)
-                }
-            }
-        } header: {
-            Text("Call audio")
-        } footer: {
-            if prefs.handsFreeAudio {
-                Text("Pair your phone in macOS Bluetooth settings first. Audio routing depends on the phone and Mac supporting hands-free calls together.")
             }
         }
     }

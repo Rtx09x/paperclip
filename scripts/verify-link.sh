@@ -23,8 +23,8 @@ else
         https://repo.maven.apache.org/maven2/com/vaadin/external/google/android-json/0.0.20131108.vaadin1/android-json-0.0.20131108.vaadin1.jar \
         -o "$scratch/android-json.jar"
 fi
-swiftc "$scratch"/*.swift "$harness/LinkCheck.swift" -o "$scratch/MacLinkCheck"
+swiftc "$scratch"/*.swift Sources/PaperClip/Transfers/*.swift "$harness/LinkCheck.swift" -o "$scratch/MacLinkCheck"
 "$scratch/MacLinkCheck" --check-bluetooth-stream
 "$kotlin" -jvm-target 17 -include-runtime -cp "$scratch/android-json.jar" -d "$scratch/peer.jar" \
-    "$harness/LinkCheck.kt" android/app/src/main/java/dev/paperclip/connection/SecureFrames.kt
+    "$harness/LinkCheck.kt" android/app/src/main/java/dev/paperclip/connection/{SecureFrames,PeerLANHint,BluetoothPayloads}.kt
 python3 "$harness/check.py" "$scratch" "$java"

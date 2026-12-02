@@ -1,17 +1,14 @@
 package dev.paperclip
 
-import android.app.AlertDialog
 import android.content.Intent
-import android.content.res.ColorStateList
 import android.net.Uri
 import android.text.TextUtils
 import android.text.format.DateUtils
 import android.text.format.Formatter
 import android.widget.LinearLayout
-import android.widget.ProgressBar
+import com.google.android.material.progressindicator.LinearProgressIndicator
 import dev.paperclip.connection.ConnectionStatus
 import dev.paperclip.connection.PeerPresence
-import dev.paperclip.features.AndroidFeatures.ClipboardSendMode
 import dev.paperclip.features.transfer.TransferDirection
 import dev.paperclip.features.transfer.TransferEntry
 import dev.paperclip.features.transfer.TransferStatus
@@ -30,107 +27,193 @@ internal fun MainActivity.renderDevice(target: LinearLayout) {
         return
     }
     val state = owner.state
-    val battery = owner.features.remoteBattery.takeIf { owner.isConnected }
-    target.addView(ui.hero(11).apply {
-        val top = ui.row(10).apply {
-            addView(ui.badge(CompanionIcon.MAC))
-            addView(ui.space(1), LinearLayout.LayoutParams(0, 1, 1f))
-            if (battery != null) {
-                addView(ui.icon(CompanionIcon.BATTERY, ui.muted), LinearLayout.LayoutParams(ui.dp(20), ui.dp(20)))
-                addView(ui.note("${battery.level}%${if (battery.charging) " · Charging" else ""}"))
+    val canUseMac = owner.isConnected && state.presence != PeerPresence.SLEEPING
+    val battery = owner.features.battery.remote.takeIf { canUseMac }
+    target.addView(ui.panel(10, 17).apply {
+        addView(ui.row(14).apply {
+            addView(ui.column(5).apply {
+                addView(ui.title(state.peerName ?: "Paired Mac").apply {
+                    textSize = 21f
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                addView(ui.row(6).apply {
+                    val icon = when {
+                        canUseMac && owner.isOnWiFi -> CompanionIcon.WIFI
+                        canUseMac -> CompanionIcon.BLUETOOTH
+                        else -> null
+                    }
+                    if (icon != null && !state.checking) {
+                        addView(ui.icon(icon, ui.muted), LinearLayout.LayoutParams(ui.dp(15), ui.dp(15)))
+                    }
+                    addView(ui.note(owner.displayStatus()))
+                })
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            battery?.let { power ->
+                addView(ui.row(5).apply {
+                    contentDescription = if (power.charging) "Mac battery ${power.level}%, charging" else "Mac battery ${power.level}%"
+                    isFocusable = true
+                    val level = ui.text("${power.level}%", 14f, ui.muted, true).apply {
+                        importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    }
+                    addView(level)
+                    val glyph = if (power.charging) CompanionIcon.BATTERY_CHARGING else CompanionIcon.BATTERY
+                    addView(ui.icon(glyph, if (power.charging) ui.accent else ui.muted),
+                        LinearLayout.LayoutParams(ui.dp(24), ui.dp(24)))
+                })
             }
-        }
-        addView(top)
-        addView(ui.space(2))
-        addView(ui.title(state.peerName ?: "Paired Mac").apply {
-            maxLines = 3
-            ellipsize = TextUtils.TruncateAt.END
         })
-        val status = when {
-            state.presence == PeerPresence.SLEEPING -> "Mac is sleeping"
-            owner.isOnWiFi -> "Connected over Wi-Fi"
-            owner.isConnected -> "Connected over Bluetooth"
-            state.status == ConnectionStatus.CONNECTING -> "Reconnecting…"
-            else -> "Ready to reconnect"
-        }
-        addView(ui.row(8).apply {
-            addView(android.view.View(this@renderDevice).apply {
-                background = ui.shape(if (owner.isConnected) ui.accent else ui.muted, 4)
-                importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            }, LinearLayout.LayoutParams(ui.dp(7), ui.dp(7)))
-            addView(ui.text(status, 14f, if (owner.isConnected) ui.accent else ui.muted, true))
-        })
-        if (owner.isConnected && !owner.isOnWiFi) addView(ui.note("Files and clipboard wait for Wi-Fi."))
-        if (!owner.isConnected) {
+        if (canUseMac && !owner.isOnWiFi) addView(ui.note("Files wait for Wi-Fi."))
+        if (!canUseMac) {
             state.lastSeenAtMillis?.let {
-                addView(ui.note("Last seen ${DateUtils.getRelativeTimeSpanString(it, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)}"))
+                val seen = DateUtils.getRelativeTimeSpanString(it, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)
+                addView(ui.note("Last seen $seen"))
             }
-            state.detail?.let { addView(ui.note(it)) }
-            if (state.status != ConnectionStatus.CONNECTING) {
+            val recovery = when {
+                state.presence == PeerPresence.SLEEPING -> "PaperClip reconnects when your Mac wakes."
+                state.status == ConnectionStatus.CONNECTING -> "Looking for your Mac."
+                else -> state.detail ?: "Open PaperClip on your Mac and check that both devices are on the same Wi-Fi."
+            }
+            addView(ui.note(recovery))
+            if (state.status != ConnectionStatus.CONNECTING && !state.checking) {
                 addView(ui.action("Reconnect") { owner.reconnect(manual = true) })
             }
         }
     })
 
-    target.addView(ui.action("Send files", filled = true, icon = CompanionIcon.FILES, click = ::openFilePicker))
+    val missingPermissions = missingCompanionPermissions(owner)
+    if (missingPermissions.isNotEmpty()) {
+        target.addView(ui.panel(padding = 9).apply {
+            addView(ui.listItem("Finish setup", missingPermissions.joinToString { it.label },
+                CompanionIcon.SETTINGS) { showSettings(SettingsPane.PERMISSIONS) })
+        })
+    }
 
-    target.addView(ui.column().apply {
-        if (owner.features.clipboardSendMode == ClipboardSendMode.MANUAL) {
-            addView(ui.listItem("Send clipboard", glyph = CompanionIcon.CLIPBOARD, enabled = owner.isOnWiFi) {
-                if (owner.features.sendClipboard(this@renderDevice)) message("Sent clipboard to Mac")
-                else message("Clipboard is empty, protected, or unavailable.")
-            })
+    target.addView(ui.column(7).apply {
+        addView(ui.section("Quick actions"))
+        addView(ui.action("Send files", filled = true, icon = CompanionIcon.FILES, click = ::openFilePicker))
+        addView(ui.panel(padding = 9).apply {
+            if (owner.features.clipboardSendEnabled) {
+                addView(ui.listItem("Send clipboard", glyph = CompanionIcon.CLIPBOARD, enabled = canUseMac) {
+                    if (owner.features.sendClipboard(this@renderDevice)) message("Sent clipboard to Mac")
+                    else message("Clipboard is empty, protected, or unavailable.")
+                })
+                addView(ui.line())
+            }
+            addView(ui.listItem("Open a link on Mac", glyph = CompanionIcon.LINK,
+                enabled = canUseMac, click = ::showSendLinkDialog))
             addView(ui.line())
-        }
-        addView(ui.listItem("Open a link on Mac", glyph = CompanionIcon.LINK,
-            enabled = owner.isConnected, click = ::showSendLinkDialog))
-        addView(ui.line())
-        addView(ui.listItem("Find Mac", glyph = CompanionIcon.RING, enabled = owner.isConnected) {
-            AlertDialog.Builder(this@renderDevice)
-                .setTitle("Find Mac")
-                .setItems(arrayOf("Ring Mac", "Stop ringing")) { _, selected ->
-                    if (selected == 0) {
-                        if (owner.features.ringPeer()) message("Ring sent to Mac")
-                    } else {
-                        owner.features.stopRingPeer()
-                    }
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
+            val ringing = owner.features.macRinging
+            addView(ui.action(if (ringing) "Stop ringing" else "Ring Mac",
+                filled = ringing, enabled = canUseMac, icon = CompanionIcon.RING) {
+                if (!owner.features.setMacRingRequested(!ringing)) message("Couldn’t reach your Mac.")
+            })
         })
     })
 
-    owner.features.media?.let { media ->
-        target.addView(ui.column(8).apply {
-            addView(ui.line())
-            addView(ui.section("Playing on Mac"))
-            addView(ui.label(media.title.ifBlank { media.source }))
-            if (media.artist.isNotBlank()) addView(ui.note(media.artist))
-            if (media.duration > 0) addView(ui.note("${mediaTime(media.position)} / ${mediaTime(media.duration)}"))
-            val buttons = buildList {
-                if ("previous" in media.actions) add(ui.action("Previous") { owner.features.sendMediaCommand("previous") })
-                val playback = if (media.playing) "pause" else "play"
-                if (playback in media.actions) {
-                    add(ui.action(if (media.playing) "Pause" else "Play") { owner.features.sendMediaCommand(playback) })
+    val players = listOfNotNull(
+        owner.features.phonePlayback?.let { true to it },
+        owner.features.media?.takeIf { canUseMac }?.let { false to it }
+    ).sortedByDescending { (_, media) -> media.playing }
+    for ((onPhone, media) in players) {
+        fun command(action: String) = if (onPhone) owner.features.controlPhone(action) else owner.features.sendMediaCommand(action)
+        target.addView(ui.panel(8).apply {
+            addView(ui.row(12).apply {
+                val artwork = if (onPhone) null else owner.features.macArtwork
+                val cover = if (artwork != null) {
+                    android.widget.ImageView(this@renderDevice).apply {
+                        setImageBitmap(artwork)
+                        scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                        background = android.graphics.drawable.GradientDrawable().apply {
+                            cornerRadius = ui.dp(12).toFloat()
+                            setColor(ui.divider)
+                        }
+                        clipToOutline = true
+                    }
+                } else ui.badge(CompanionIcon.MUSIC)
+                addView(cover, LinearLayout.LayoutParams(ui.dp(52), ui.dp(52)))
+                addView(ui.column(2).apply {
+                    addView(ui.label(media.title.ifBlank { media.source }).apply {
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                    addView(ui.note(media.artist.ifBlank { media.source }).apply {
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    })
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+                addView(ui.icon(if (onPhone) CompanionIcon.PHONE else CompanionIcon.MAC).apply {
+                    contentDescription = if (onPhone) "Playing on this phone" else "Playing on Mac"
+                    tooltipText = contentDescription
+                }, LinearLayout.LayoutParams(ui.dp(18), ui.dp(18)))
+            })
+            if (media.duration > 0) {
+                val elapsed = ui.note("")
+                val duration = ui.note(mediaTime(media.duration))
+                val progress = LinearProgressIndicator(this@renderDevice).apply {
+                    max = 1000
+                    isIndeterminate = false
+                    importantForAccessibility = android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO
                 }
-                if ("next" in media.actions) add(ui.action("Next") { owner.features.sendMediaCommand("next") })
+                val tick = object : Runnable {
+                    override fun run() {
+                        val position = media.currentPosition()
+                        elapsed.text = mediaTime(position)
+                        progress.progress = (position.toDouble() / media.duration * progress.max).toInt()
+                        if (elapsed.isAttachedToWindow && media.playing && position < media.duration) {
+                            elapsed.postDelayed(this, 1000L - position % 1000L)
+                        }
+                    }
+                }
+                elapsed.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
+                    override fun onViewAttachedToWindow(view: android.view.View) = tick.run()
+                    override fun onViewDetachedFromWindow(view: android.view.View) { view.removeCallbacks(tick) }
+                })
+                tick.run()
+                addView(ui.row(8).apply {
+                    addView(elapsed)
+                    addView(progress, LinearLayout.LayoutParams(0, -2, 1f))
+                    addView(duration)
+                })
             }
-            if (buttons.isNotEmpty()) addView(ui.weightedRow(*buttons.toTypedArray()))
+            val playback = if (media.playing) "pause" else "play"
+            addView(ui.row(10).apply {
+                gravity = android.view.Gravity.CENTER
+                if ("previous" in media.actions) {
+                    addView(ui.iconButton(CompanionIcon.PREVIOUS, "Previous track") { command("previous") })
+                }
+                if (playback in media.actions) {
+                    val icon = if (media.playing) CompanionIcon.PAUSE else CompanionIcon.PLAY
+                    addView(ui.iconButton(icon, if (media.playing) "Pause" else "Play", emphasized = true) {
+                        command(playback)
+                    })
+                }
+                if ("next" in media.actions) {
+                    addView(ui.iconButton(CompanionIcon.NEXT, "Next track") { command("next") })
+                }
+            })
         })
     }
 }
 
 private fun MainActivity.renderSetup(target: LinearLayout, owner: PaperClipService) {
     val pairing = owner.state.status == ConnectionStatus.PAIRING
-    target.addView(ui.hero(16).apply {
+    target.addView(ui.hero(14).apply {
         addView(ui.badge(CompanionIcon.MAC))
         addView(ui.title(if (pairing) "Pairing with your Mac…" else "Pair your Mac"))
         addView(ui.note(if (pairing) "Keep PaperClip open on your Mac." else
-            "Open PaperClip on your Mac and show its pairing QR. Keep both devices on the same Wi-Fi network."))
+            "On your Mac, open Phone in PaperClip Settings. Connect both devices to the same Wi-Fi, then scan the QR code. For direct-link setup, also turn on Bluetooth and Location on your phone and Bluetooth fallback in Mac Phone settings."))
         owner.state.detail?.let { addView(ui.text(it, 14f, ui.danger)) }
+        if (pairing) {
+            addView(LinearProgressIndicator(this@renderSetup).apply {
+                isIndeterminate = true
+                contentDescription = "Pairing in progress"
+            })
+        } else {
+            addView(ui.action("Scan pairing QR", true, icon = CompanionIcon.QR, click = ::scanPairingCode))
+            addView(ui.action("Enter pairing address", click = ::showPairingAddressDialog))
+        }
     })
-    target.addView(ui.action("Scan pairing QR", true, !pairing, CompanionIcon.QR, ::scanPairingCode))
-    target.addView(ui.action("Enter pairing address", enabled = !pairing, click = ::showPairingAddressDialog))
 }
 
 internal fun MainActivity.renderTransfers(target: LinearLayout) {
@@ -152,16 +235,23 @@ internal fun MainActivity.renderTransfers(target: LinearLayout) {
     val history = setOf(TransferStatus.COMPLETED, TransferStatus.REJECTED, TransferStatus.CANCELED, TransferStatus.FAILED)
     val (finished, active) = entries.partition { it.status in history }
     if (active.isNotEmpty()) target.addView(transferList("In progress", owner, active))
-    if (finished.isNotEmpty()) target.addView(transferList("History", owner, finished))
+    if (finished.isNotEmpty()) {
+        target.addView(transferList("History", owner, finished))
+        target.addView(ui.action("Clear history") {
+            owner.transfers.clearHistory(finished.map { it.id }.toSet())
+        })
+    }
 }
 
 private fun MainActivity.transferList(title: String, owner: PaperClipService, entries: List<TransferEntry>) =
     ui.column().apply {
         addView(ui.section(title))
-        entries.forEachIndexed { index, entry ->
-            if (index > 0) addView(ui.line())
-            addView(transferRow(owner, entry))
-        }
+        addView(ui.panel(8, 10).apply {
+            entries.forEachIndexed { index, entry ->
+                if (index > 0) addView(ui.line())
+                addView(transferRow(owner, entry))
+            }
+        })
     }
 
 private fun MainActivity.transferRow(owner: PaperClipService, entry: TransferEntry) = ui.column(3).apply {
@@ -185,10 +275,8 @@ private fun MainActivity.transferRow(owner: PaperClipService, entry: TransferEnt
     addView(ui.listItem(entry.name, metadata, CompanionIcon.NOTE, click = open))
     entry.error?.let { addView(ui.text(it, 14f, ui.danger)) }
     if (entry.status == TransferStatus.TRANSFERRING || entry.status == TransferStatus.PAUSED) {
-        val bar = ProgressBar(this@transferRow, null, android.R.attr.progressBarStyleHorizontal).apply {
+        val bar = LinearProgressIndicator(this@transferRow).apply {
             max = 100
-            progressTintList = ColorStateList.valueOf(ui.accent)
-            progressBackgroundTintList = ColorStateList.valueOf(ui.divider)
         }
         val bytes = ui.note("")
         addView(bar)

@@ -43,9 +43,10 @@ internal class FeatureNotifications(private val context: Context) {
             .build())
     }
 
-    fun photo(): Boolean {
+    fun photo(requestId: String?): Boolean {
         val intent = Intent(context, MainActivity::class.java)
             .setAction(MainActivity.ACTION_TAKE_PHOTO)
+            .putExtra(MainActivity.EXTRA_PHOTO_REQUEST_ID, requestId)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         val open = PendingIntent.getActivity(
             context, PHOTO_ID, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
@@ -53,6 +54,7 @@ internal class FeatureNotifications(private val context: Context) {
         return post(PHOTO_ID, make(REQUESTS, "PaperClip requests")
             .setContentTitle("Take a photo for your Mac")
             .setContentText("Tap to open the camera.")
+            .setTimeoutAfter(PhonePhotoRequests.LIFETIME_MILLIS)
             .setContentIntent(open)
             .setAutoCancel(true)
             .build())
@@ -104,11 +106,11 @@ internal class FeatureNotifications(private val context: Context) {
 
     fun hideRing() = manager.cancel(RING_ID)
     fun hideMedia() = manager.cancel(MEDIA_ID)
+    fun cancelPhotoPrompt() = manager.cancel(PHOTO_ID)
 
-    fun cancelPeerPrompts(wifiOnly: Boolean = false) {
-        manager.cancel(PHOTO_ID)
+    fun cancelPeerPrompts() {
         manager.cancel(DIAL_ID)
-        if (!wifiOnly) manager.cancel(LINK_ID)
+        manager.cancel(LINK_ID)
     }
 
     fun make(channel: String, title: String, importance: Int = NotificationManager.IMPORTANCE_DEFAULT): Notification.Builder {
@@ -159,11 +161,14 @@ internal class FindPhone(
 
     fun start(): Boolean {
         stop()
-        val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+        val sounds = context.getSharedPreferences("phone_sounds", Context.MODE_PRIVATE)
+        val uri = sounds.getString("findTone", null)?.let(Uri::parse)
+            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
             ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
         ringtone = runCatching {
             RingtoneManager.getRingtone(context, uri)?.apply {
                 audioAttributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM).build()
+                volume = sounds.getInt("findLevel", 10).coerceIn(0, 10) / 10f
                 isLooping = true
                 play()
             }

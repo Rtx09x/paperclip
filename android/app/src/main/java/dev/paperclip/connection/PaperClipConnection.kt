@@ -1,10 +1,6 @@
 package dev.paperclip.connection
 
-import android.bluetooth.BluetoothAdapter
-import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.nsd.NsdManager
@@ -15,9 +11,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import org.json.JSONObject
-import java.io.IOException
 import java.net.InetAddress
-import java.util.UUID
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -42,6 +36,7 @@ data class ConnectionState(
     val presence: PeerPresence = PeerPresence.UNKNOWN,
     val lastSeenAtMillis: Long? = null,
     val transport: ConnectionTransport? = null,
+    val checking: Boolean = false,
 )
 
 /** State is delivered on the main thread. Messages are delivered in order on the socket reader. */
@@ -52,7 +47,6 @@ class PaperClipConnection(
 ) : AutoCloseable {
     private val app = context.applicationContext
     private val store = TrustedPeerStore(app)
-    private val preferences = app.getSharedPreferences("connection", Context.MODE_PRIVATE)
     private val connectivity = app.getSystemService(ConnectivityManager::class.java)
     private val nsd = app.getSystemService(NsdManager::class.java)
     private val wifi = app.getSystemService(WifiManager::class.java)
@@ -72,17 +66,17 @@ class PaperClipConnection(
         ?.take(128) ?: Build.MODEL.trim().take(128).ifBlank { "Android phone" }
 
     @Volatile private var trusted = store.read()
-    @Volatile private var active: Session? = null
+    @Volatile private var active: LinkSession? = null
     @Volatile private var state = ConnectionState(ConnectionStatus.DISCONNECTED, trusted?.peer?.name)
 
     private var running = false
-    private var bluetoothMonitoring = false
     private var localPresence = PeerPresence.AWAKE
     private var pendingPairing: PendingPairing? = null
     private var dialer: TcpDialer? = null
     private var dialTimeout: ScheduledFuture<*>? = null
-    private var bleDialer: BleDialer? = null
-    private var bleTimeout: ScheduledFuture<*>? = null
+    private var proximityRequested = false
+    private var proximity: ProximitySampling? = null
+    private var proximityRetry: ScheduledFuture<*>? = null
     private var discovery: PeerDiscovery? = null
     private var discoveryStop: ScheduledFuture<*>? = null
     private var discovered = emptyList<Endpoint>()
@@ -90,7 +84,6 @@ class PaperClipConnection(
     private var trustedEndpoints = emptyList<Endpoint>()
     private var discoveredDuringDial = false
     private var retry: ScheduledFuture<*>? = null
-    private var liveness: ScheduledFuture<*>? = null
     private var attempts = 0
     private var discoveryDeadline = 0L
     private val networkAddresses = mutableMapOf<Network, Set<InetAddress>>()
@@ -111,29 +104,27 @@ class PaperClipConnection(
         },
         onLost = ::networkLost,
     )
-    private val bluetooth = object : BroadcastReceiver() {
-        override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == BluetoothAdapter.ACTION_STATE_CHANGED) refreshBluetoothFallback()
-        }
-    }
+    private val bluetooth = BluetoothFallback(
+        app, controller, io, ::submit, ::refreshBluetoothFallback, ::bluetoothDialFinished,
+    )
 
     fun getPeer(): TrustedPeer? = trusted?.peer
 
     fun getState(): ConnectionState = state
 
-    fun getBluetoothFallbackEnabled(): Boolean = preferences.getBoolean(BLUETOOTH_FALLBACK, false)
+    fun getBluetoothFallbackEnabled(): Boolean = bluetooth.enabled
 
     fun setBluetoothFallbackEnabled(enabled: Boolean) {
-        preferences.edit().putBoolean(BLUETOOTH_FALLBACK, enabled).apply()
+        bluetooth.enabled = enabled
         refreshBluetoothFallback()
     }
 
     fun refreshBluetoothFallback() {
         submit {
-            updateBluetoothMonitoring()
-            if (!getBluetoothFallbackEnabled() || !BleDialer.available(app)) {
-                val connecting = bleDialer != null
-                stopBluetoothDial()
+            bluetooth.updateMonitoring(running)
+            if (!bluetooth.available) {
+                val connecting = bluetooth.dialing
+                bluetooth.stopDial()
                 active?.takeIf { it.link.transport == ConnectionTransport.BLUETOOTH }?.let {
                     lose(it, reconnect = true)
                 }
@@ -164,14 +155,15 @@ class PaperClipConnection(
             startMonitoring()
             stopRecovery()
             stopTrustedDiscovery()
-            stopBluetoothDial()
+            bluetooth.stopDial()
+            setProximityRequested(false)
             active?.let { lose(it, reconnect = false) }
             pendingPairing = PendingPairing(ticket, elapsed() + TICKET_LIFETIME)
             startRecovery()
         }
     }
 
-    fun reconnect() {
+    fun reconnect(manual: Boolean = false) {
         submit {
             if (!running) startMonitoring()
             val session = active
@@ -181,8 +173,11 @@ class PaperClipConnection(
                 startRecovery()
             }
             if (session != null) {
-                cancelLiveness()
-                probe(session, session.received, 0, recoverOnFailure = true)
+                if (manual) {
+                    session.manuallyChecking = true
+                    publish(ConnectionStatus.CONNECTED)
+                }
+                session.checkNow(recoverOnFailure = true)
             }
         }
     }
@@ -192,7 +187,8 @@ class PaperClipConnection(
             pendingPairing = null
             stopRecovery()
             stopTrustedDiscovery()
-            stopBluetoothDial()
+            bluetooth.stopDial()
+            setProximityRequested(false)
             active?.let { lose(it, reconnect = false) }
             trusted = null
             val cleared = store.clear()
@@ -204,20 +200,11 @@ class PaperClipConnection(
         if (presence == PeerPresence.UNKNOWN) return
         submit {
             localPresence = presence
-            active?.let { enqueue(it, presenceMessage(presence).toString().encodeToByteArray()) }
+            active?.sendPresence(presence)
         }
     }
 
-    /** App UI calls enqueue a bounded write. Calls off the main thread wait for the record to be written. */
-    fun send(message: JSONObject): Boolean {
-        val session = active ?: return false
-        val type = message.opt("type")
-        if (type !is String || type == "hello") return false
-        if (session.link.transport == ConnectionTransport.BLUETOOTH && type !in bleMessageTypes) return false
-        val bytes = message.toString()?.encodeToByteArray() ?: return false
-        if (bytes.size !in 1..(session.link.frames.maximumRecordSize - SecureFrames.TAG_BYTES)) return false
-        return if (Looper.myLooper() == Looper.getMainLooper()) enqueue(session, bytes) else write(session, bytes)
-    }
+    fun send(message: JSONObject): Boolean = active?.send(message) == true
 
     override fun close() {
         if (!disposed.compareAndSet(false, true)) return
@@ -232,64 +219,35 @@ class PaperClipConnection(
     private fun startMonitoring() {
         if (running) return
         running = true
-        updateBluetoothMonitoring()
+        bluetooth.updateMonitoring(running)
         networks.start()
     }
 
     private fun stopInternal() {
         running = false
-        updateBluetoothMonitoring()
+        bluetooth.updateMonitoring(running)
         networks.stop()
         networkAddresses.clear()
         pendingPairing = null
         stopRecovery()
         stopTrustedDiscovery()
-        stopBluetoothDial()
+        bluetooth.stopDial()
+        setProximityRequested(false)
         active?.let { lose(it, reconnect = false) }
         publish(ConnectionStatus.DISCONNECTED)
     }
 
-    private fun updateBluetoothMonitoring() {
-        val shouldMonitor = running && getBluetoothFallbackEnabled()
-        if (shouldMonitor == bluetoothMonitoring) return
-        if (!shouldMonitor) {
-            runCatching { app.unregisterReceiver(bluetooth) }
-            bluetoothMonitoring = false
-            return
-        }
-        bluetoothMonitoring = runCatching {
-            val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
-            if (Build.VERSION.SDK_INT >= 33) {
-                app.registerReceiver(bluetooth, filter, Context.RECEIVER_EXPORTED)
-            } else {
-                app.registerReceiver(bluetooth, filter)
-            }
-        }.isSuccess
-    }
-
     private fun startBluetoothDial(): Boolean {
-        if (!running || active != null || pendingPairing != null || bleDialer != null ||
-            !getBluetoothFallbackEnabled() || !BleDialer.available(app)
-        ) return false
+        if (!running || active != null || pendingPairing != null || bluetooth.dialing || !bluetooth.available) return false
         val record = trusted ?: return false
-        val attempt = BleDialer(app, record.secret, localName)
-        bleDialer = attempt
+        setProximityRequested(false)
         publish(ConnectionStatus.CONNECTING)
-        bleTimeout = controller.schedule({ bluetoothDialFinished(attempt, null) }, 25, TimeUnit.SECONDS)
-        io.execute {
-            val link = runCatching { attempt.connect() }.getOrNull()
-            if (!submit { bluetoothDialFinished(attempt, link) }) link?.close()
-        }
+        bluetooth.dial(record.secret, localName)
         return true
     }
 
-    private fun bluetoothDialFinished(attempt: BleDialer, link: OpenLink?) {
-        if (bleDialer !== attempt) {
-            link?.close()
-            return
-        }
-        stopBluetoothDial()
-        if (active != null || pendingPairing != null || !getBluetoothFallbackEnabled()) {
+    private fun bluetoothDialFinished(link: OpenLink?) {
+        if (active != null || pendingPairing != null || !bluetooth.enabled) {
             link?.close()
         } else if (link != null) {
             activate(link)
@@ -298,17 +256,52 @@ class PaperClipConnection(
         }
     }
 
-    private fun stopBluetoothDial() {
-        bleTimeout?.cancel(false)
-        bleTimeout = null
-        bleDialer?.close()
-        bleDialer = null
+    private fun setProximityRequested(enabled: Boolean) {
+        proximityRequested = enabled
+        if (enabled) {
+            startProximitySampling()
+        } else {
+            proximityRetry?.cancel(false)
+            proximityRetry = null
+            proximity?.close()
+            proximity = null
+        }
+    }
+
+    private fun startProximitySampling() {
+        val session = active ?: return
+        if (!running || !proximityRequested || proximity != null || proximityRetry != null) return
+        val dialer = if (session.link.transport == ConnectionTransport.WIFI) {
+            val record = trusted ?: return
+            BleDialer(app, record.secret, localName, purpose = "proximity")
+        } else null
+        val sampling = ProximitySampling(dialer)
+        proximity = sampling
+        io.execute {
+            sampling.run(session)
+            submit {
+                if (proximity !== sampling) return@submit
+                proximity = null
+                if (proximityRequested) {
+                    proximityRetry = controller.schedule({
+                        proximityRetry = null
+                        startProximitySampling()
+                    }, if (BleDialer.available(app)) 10 else 30, TimeUnit.SECONDS)
+                }
+            }
+        }
     }
 
     private fun networkAvailable() {
-        if (running && active?.link?.transport != ConnectionTransport.WIFI &&
-            dialer == null && retry == null
-        ) startRecovery()
+        if (!running) return
+        val session = active
+        if (session?.link?.transport == ConnectionTransport.WIFI) {
+            if (!session.probing && session.presence == PeerPresence.AWAKE) {
+                session.checkNow(intervalSeconds = 2)
+            }
+        } else if (dialer == null && retry == null) {
+            startRecovery()
+        }
     }
 
     private fun networkLost(network: Network) {
@@ -319,31 +312,36 @@ class PaperClipConnection(
         }
     }
 
-    private fun startRecovery() {
+    private fun startRecovery(tryBluetooth: Boolean = false) {
         stopRecovery()
         if (!running || active?.link?.transport == ConnectionTransport.WIFI) return
         val service = pendingPairing?.ticket?.service ?: trusted?.peer?.service ?: return
         if (pendingPairing != null || !startTrustedDiscovery()) startBoundedDiscovery(service)
         connect()
-        if (networks.current().isEmpty()) startBluetoothDial()
+        if (tryBluetooth || networks.current().isEmpty()) startBluetoothDial()
     }
 
-    private fun startTrustedDiscovery(ignoreCachedEndpoint: Boolean = false): Boolean {
+    private fun startTrustedDiscovery(ignoreCachedEndpoint: Boolean = false, sleepingWakeID: String? = null): Boolean {
         if (trustedDiscovery != null) return true
         if (Build.VERSION.SDK_INT < 34 || !running || pendingPairing != null ||
             active?.link?.transport == ConnectionTransport.WIFI) return false
         val peer = trusted?.peer ?: return false
-        var ignoreCached = ignoreCachedEndpoint
+        var awaitingWake = ignoreCachedEndpoint
         lateinit var observer: TrustedPeerDiscovery
-        observer = TrustedPeerDiscovery(nsd, peer.service, changed = { endpoints ->
+        observer = TrustedPeerDiscovery(nsd, peer.service, changed = { endpoints, wakeID ->
             submit {
                 if (trustedDiscovery !== observer) return@submit
                 val previous = trustedEndpoints
                 trustedEndpoints = endpoints
                 // A cached advertisement does not establish that a sleeping Mac has returned.
-                val cached = ignoreCached && endpoints.any { it.host == peer.host && it.port == peer.port }
-                ignoreCached = false
-                if (cached || endpoints.none { it !in previous }) return@submit
+                val newWake = awaitingWake && sleepingWakeID != null && wakeID != null && wakeID != sleepingWakeID
+                if (awaitingWake && !newWake && endpoints.any { it.host == peer.host && it.port == peer.port }) {
+                    // Older Macs have no wake ID. Wait for their next discovery change.
+                    if (sleepingWakeID == null || wakeID == null) awaitingWake = false
+                    return@submit
+                }
+                awaitingWake = false
+                if (!newWake && endpoints.none { it !in previous }) return@submit
                 if (dialer != null) {
                     discoveredDuringDial = true
                 } else {
@@ -420,11 +418,12 @@ class PaperClipConnection(
         val endpoint = if (ticket != null) Endpoint(ticket.host, ticket.port)
             else previous?.peer?.let { Endpoint(it.host, it.port) } ?: return
         val service = ticket?.service ?: previous?.peer?.service ?: return
-        val endpoints = trustedEndpoints + discovered + endpoint
+        val bluetoothHint = active?.lanHint?.address?.let { Endpoint(it.host, it.port) }
+        val endpoints = listOfNotNull(bluetoothHint) + trustedEndpoints + discovered + endpoint
         discoveredDuringDial = false
         attempts++
         if (active == null) publish(if (ticket == null) ConnectionStatus.CONNECTING else ConnectionStatus.PAIRING)
-        val attempt = TcpDialer(networks, endpoints.distinct(), secret, localName)
+        val attempt = TcpDialer(networks, endpoints.distinct(), secret, localName, bluetoothHint)
         dialer = attempt
         dialTimeout = controller.schedule({
             attempt.close()
@@ -445,6 +444,9 @@ class PaperClipConnection(
         dialTimeout?.cancel(false)
         dialTimeout = null
         if (link == null) {
+            if (attempts == 1 && pendingPairing == null && discovery == null && trustedEndpoints.isEmpty()) {
+                startBoundedDiscovery(service)
+            }
             if (attempts >= 3 && discoveredDuringDial) {
                 attempts = 0
                 connect()
@@ -483,21 +485,29 @@ class PaperClipConnection(
         pendingPairing = null
         stopRecovery()
         stopTrustedDiscovery()
-        stopBluetoothDial()
+        bluetooth.stopDial()
         activate(link)
     }
 
     private fun activate(link: OpenLink) {
+        setProximityRequested(false)
         val previous = active
-        cancelLiveness()
-        val session = Session(link)
+        val session = LinkSession(
+            link, controller, writer, ::submit, { active === it },
+            onMessage = onMessage,
+            onProximity = ::setProximityRequested,
+            onPresence = ::receivePresence,
+            onLost = { lose(it, reconnect = true) },
+            onProbeFailed = ::probeFailed,
+            onCheckFinished = { publish(ConnectionStatus.CONNECTED) },
+        )
         active = session
-        previous?.link?.close()
-        enqueue(session, presenceMessage(localPresence).toString().encodeToByteArray())
+        previous?.close()
+        session.sendPresence(localPresence)
         publish(ConnectionStatus.CONNECTED)
-        scheduleIdleCheck(session)
+        session.scheduleIdleCheck()
         main.post {
-            submit { if (active === session) io.execute { read(session) } }
+            submit { if (active === session) io.execute(session::read) }
         }
     }
 
@@ -506,7 +516,7 @@ class PaperClipConnection(
             pairingFailed("Couldn’t authenticate the Mac. Check Wi-Fi and open a fresh pairing code.")
         } else {
             stopRecovery()
-            if (active == null && !startBluetoothDial() && bleDialer == null) {
+            if (active == null && !startBluetoothDial() && !bluetooth.dialing) {
                 publish(ConnectionStatus.DISCONNECTED)
             }
         }
@@ -518,133 +528,42 @@ class PaperClipConnection(
         publish(ConnectionStatus.DISCONNECTED, detail)
     }
 
-    private fun read(session: Session) {
-        try {
-            while (active === session) {
-                val message = session.link.frames.read()
-                if (active !== session) return
-                if (message.opt("type") == "hello") throw IOException("Unexpected hello")
-                session.lastHeard = elapsed()
-                session.lastSeenAt = System.currentTimeMillis()
-                session.received++
-                if (session.link.transport == ConnectionTransport.BLUETOOTH &&
-                    message.optString("type") !in bleMessageTypes
-                ) continue
-                when (message.optString("type")) {
-                    "ping" -> {
-                        val pong = JSONObject().put("type", "pong")
-                        (message.opt("id") as? String)?.let { pong.put("id", it) }
-                        if (!enqueue(session, pong.toString().encodeToByteArray())) {
-                            throw IOException("Could not queue a liveness response")
-                        }
-                    }
-                    "pong" -> Unit
-                    "presence" -> {
-                        val presence = PeerPresence.entries.firstOrNull {
-                            it != PeerPresence.UNKNOWN && it.wireName == message.opt("state")
-                        } ?: throw IOException("Invalid presence")
-                        submit { receivePresence(session, presence) }
-                    }
-                    else -> onMessage(message)
-                }
-            }
-        } catch (_: Exception) {
-            submit { lose(session, reconnect = true) }
-        }
-    }
-
-    private fun receivePresence(session: Session, presence: PeerPresence) {
+    private fun receivePresence(session: LinkSession, presence: PeerPresence, message: JSONObject) {
         if (active !== session) return
         session.presence = presence
+        session.wakeID = message.opt("wake") as? String
+        if (presence == PeerPresence.CLOSING || presence == PeerPresence.SLEEPING) setProximityRequested(false)
         if (presence == PeerPresence.CLOSING) {
             lose(session, reconnect = true)
             return
         }
         publish(ConnectionStatus.CONNECTED)
-        if (presence == PeerPresence.AWAKE) scheduleIdleCheck(session) else cancelLiveness()
+        session.updateLiveness()
+        if (session.link.transport == ConnectionTransport.BLUETOOTH &&
+            session.lanHint.update(message.opt("lan").takeIf { presence == PeerPresence.AWAKE })
+        ) startRecovery()
     }
 
-    private fun enqueue(session: Session, bytes: ByteArray): Boolean = try {
-        writer.execute { write(session, bytes) }
-        true
-    } catch (_: RejectedExecutionException) {
-        false
-    }
-
-    private fun write(session: Session, bytes: ByteArray): Boolean {
-        if (active !== session) return false
-        // Closing the link releases both a blocked socket write and any writer waiting behind it.
-        val writing = AtomicBoolean(true)
-        val timeout = try {
-            controller.schedule({
-                if (writing.compareAndSet(true, false)) lose(session, reconnect = true)
-            }, WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        } catch (_: RejectedExecutionException) {
-            return false
-        }
-        return try {
-            session.link.frames.write(bytes)
-            writing.compareAndSet(true, false)
-        } catch (_: Exception) {
-            submit { lose(session, reconnect = true) }
-            false
-        } finally {
-            writing.set(false)
-            timeout.cancel(false)
-        }
-    }
-
-    private fun lose(session: Session, reconnect: Boolean) {
+    private fun lose(session: LinkSession, reconnect: Boolean) {
         if (active !== session) return
+        setProximityRequested(false)
         active = null
-        session.link.close()
-        cancelLiveness()
-        state = state.copy(lastSeenAtMillis = session.lastSeenAt)
+        session.close()
+        state = state.copy(lastSeenAtMillis = session.lastSeenAt, presence = session.presence)
         publish(ConnectionStatus.DISCONNECTED)
         if (reconnect && running && dialer == null && retry == null) {
-            if (session.presence == PeerPresence.SLEEPING) startTrustedDiscovery(ignoreCachedEndpoint = true)
-            else startRecovery()
+            if (session.presence == PeerPresence.SLEEPING) startTrustedDiscovery(ignoreCachedEndpoint = true, sleepingWakeID = session.wakeID)
+            else startRecovery(tryBluetooth = session.link.transport == ConnectionTransport.WIFI)
         }
     }
 
-    private fun scheduleIdleCheck(session: Session) {
-        cancelLiveness()
-        val remaining = (IDLE_BEFORE_PROBE - (elapsed() - session.lastHeard)).coerceAtLeast(1)
-        liveness = controller.schedule({
-            if (active !== session) return@schedule
-            val lastHeard = session.lastHeard
-            if (elapsed() - lastHeard >= IDLE_BEFORE_PROBE) {
-                probe(session, session.received, 0)
-            } else {
-                scheduleIdleCheck(session)
-            }
-        }, remaining, TimeUnit.MILLISECONDS)
-    }
-
-    private fun probe(session: Session, received: Long, index: Int, recoverOnFailure: Boolean = false) {
-        if (active !== session) return
-        if (session.received != received) {
-            if (session.presence != PeerPresence.SLEEPING && session.presence != PeerPresence.CLOSING) {
-                scheduleIdleCheck(session)
-            }
-            return
+    private fun probeFailed(session: LinkSession, recoverOnFailure: Boolean) {
+        lose(session, reconnect = false)
+        if ((recoverOnFailure || session.presence != PeerPresence.SLEEPING) && running && dialer == null && retry == null) {
+            startRecovery(tryBluetooth = session.link.transport == ConnectionTransport.WIFI)
+        } else {
+            startTrustedDiscovery(ignoreCachedEndpoint = true, sleepingWakeID = session.wakeID)
         }
-        if (index == 3) {
-            lose(session, reconnect = false)
-            if (recoverOnFailure && running && dialer == null && retry == null) startRecovery()
-            else startTrustedDiscovery(ignoreCachedEndpoint = true)
-            return
-        }
-        val ping = JSONObject().put("type", "ping").put("id", UUID.randomUUID().toString())
-        enqueue(session, ping.toString().encodeToByteArray())
-        liveness = controller.schedule({
-            probe(session, received, index + 1, recoverOnFailure)
-        }, 8, TimeUnit.SECONDS)
-    }
-
-    private fun cancelLiveness() {
-        liveness?.cancel(false)
-        liveness = null
     }
 
     private fun publish(status: ConnectionStatus, detail: String? = null) {
@@ -654,10 +573,13 @@ class PaperClipConnection(
             peerName = session?.link?.name ?: trusted?.peer?.name,
             detail = detail,
             presence = session?.presence
-                ?: state.presence.takeIf { trusted != null && it == PeerPresence.SLEEPING }
+                ?: state.presence.takeIf {
+                    trusted != null && (it == PeerPresence.SLEEPING || it == PeerPresence.CLOSING)
+                }
                 ?: PeerPresence.UNKNOWN,
             lastSeenAtMillis = session?.lastSeenAt ?: state.lastSeenAtMillis.takeIf { trusted != null },
             transport = session?.link?.transport,
+            checking = session?.manuallyChecking == true,
         )
         if (state == next) return
         state = next
@@ -676,20 +598,8 @@ class PaperClipConnection(
 
     private data class PendingPairing(val ticket: PairingTicket, val deadline: Long)
 
-    private class Session(val link: OpenLink) {
-        @Volatile var lastHeard = elapsed()
-        @Volatile var lastSeenAt = System.currentTimeMillis()
-        @Volatile var received = 0L
-        var presence = PeerPresence.UNKNOWN
-    }
-
     private companion object {
-        const val IDLE_BEFORE_PROBE = 30 * 60 * 1000L
         const val TICKET_LIFETIME = 3 * 60 * 1000L
-        const val WRITE_TIMEOUT_SECONDS = 15L
-        const val BLUETOOTH_FALLBACK = "bluetooth-fallback"
         fun elapsed() = SystemClock.elapsedRealtime()
-        fun presenceMessage(presence: PeerPresence) =
-            JSONObject().put("type", "presence").put("state", presence.wireName)
     }
 }

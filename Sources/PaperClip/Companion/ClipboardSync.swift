@@ -4,6 +4,9 @@ import ImageIO
 
 @MainActor
 final class ClipboardSync {
+    private static let concealed = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+    private static let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+
     private var timer: Timer?
     private var lastCount = 0
     private var send: (([String: Any]) -> Void)?
@@ -26,22 +29,46 @@ final class ClipboardSync {
         }
     }
 
-    func receive(_ message: [String: Any]) {
-        guard send != nil else { return }
-        if protect && message["sensitive"] as? Bool == true && message["explicit"] as? Bool != true { return }
-        let pasteboard = NSPasteboard.general
+    func copyCapturedPhoto(_ url: URL) {
+        guard let image = NSImage(contentsOf: url) else { return }
+        writeCapturedPhoto(image)
+    }
+
+    func copyCapturedPhoto(_ data: Data) {
+        guard let image = NSImage(data: data) else { return }
+        writeCapturedPhoto(image)
+    }
+
+    private func writeCapturedPhoto(_ image: NSImage) {
+        let board = NSPasteboard.general
+        board.clearContents()
+        board.writeObjects([image])
+        lastCount = board.changeCount
+    }
+
+    var acceptRequest: ((String) -> Bool)?
+    var didReceiveRequest: ((String) -> Void)?
+
+    func receive(_ message: [String: Any], in pasteboard: NSPasteboard = .general) {
+        let request = message["requestId"] as? String
+        if let request, acceptRequest?(request) != true { return }
+        let marked = message["sensitive"] as? Bool == true
+        guard send != nil, !protect || !marked || message["explicit"] as? Bool == true else { return }
+        let item = NSPasteboardItem()
         if let text = message["text"] as? String, text.utf8.count <= 240_000 {
-            pasteboard.clearContents()
-            pasteboard.setString(text, forType: .string)
+            item.setString(text, forType: .string)
         } else if let payload = message["image"] as? String,
                   let bytes = Data(base64Encoded: payload), bytes.count <= 350_000,
                   let png = Self.safePNG(bytes) {
-            pasteboard.clearContents()
-            pasteboard.setData(png, forType: .png)
+            item.setData(png, forType: .png)
         } else {
             return
         }
+        if marked { item.setData(Data(), forType: Self.concealed) }
+        pasteboard.clearContents()
+        guard pasteboard.writeObjects([item]) else { return }
         lastCount = pasteboard.changeCount
+        if let request { didReceiveRequest?(request) }
     }
 
     private static func safePNG(_ bytes: Data) -> Data? {
@@ -58,16 +85,27 @@ final class ClipboardSync {
         let pasteboard = NSPasteboard.general
         guard let send, pasteboard.changeCount != lastCount else { return }
         lastCount = pasteboard.changeCount
-        let marked = pasteboard.types?.contains { type in
-            ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"].contains(type.rawValue)
+        if let message = currentItem(explicit: false) { send(message) }
+    }
+
+    func currentItem(explicit: Bool, in pasteboard: NSPasteboard = .general) -> [String: Any]? {
+        let marked = pasteboard.pasteboardItems?.contains { item in
+            item.types.contains(Self.concealed) || item.types.contains(Self.transient)
         } == true
-        if marked && protect { return }
+        guard explicit || !marked || !protect else { return nil }
+        var message: [String: Any] = ["type": "clipboard", "sensitive": marked, "explicit": explicit]
         if let text = pasteboard.string(forType: .string), !text.isEmpty, text.utf8.count <= 240_000 {
-            send(["type": "clipboard", "text": text, "sensitive": marked])
+            message["text"] = text
         } else if let original = pasteboard.data(forType: .png) ?? pasteboard.data(forType: .tiff),
                   original.count <= 16 * 1024 * 1024,
                   let png = Self.safePNG(original), png.count <= 350_000 {
-            send(["type": "clipboard", "image": png.base64EncodedString(), "sensitive": marked, "mime": "image/png"])
+            message["image"] = png.base64EncodedString()
+            message["mime"] = "image/png"
+        } else {
+            return nil
         }
+        guard let encoded = try? JSONSerialization.data(withJSONObject: message, options: .withoutEscapingSlashes),
+              encoded.count <= LinkRoute.wifi.maximumRecordSize - LinkWire.tagSize else { return nil }
+        return message
     }
 }

@@ -21,7 +21,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.roundToInt
 
-internal class PhoneMedia(private val context: Context, private val send: (JSONObject) -> Boolean) {
+internal class PhoneMedia(private val context: Context, private val send: (JSONObject) -> Boolean, private val changed: (JSONObject?) -> Unit) {
     private val manager = context.getSystemService(MediaSessionManager::class.java)
     private val handler = Handler(Looper.getMainLooper())
     private val component = PaperClipNotificationListener.component(context)
@@ -48,6 +48,7 @@ internal class PhoneMedia(private val context: Context, private val send: (JSONO
         controllers.clear()
         ordered = emptyList()
         selected = null
+        changed(null)
         if (notifyPeer) send(message("mediaState").put("available", false))
         lastPacket = null
     }
@@ -127,7 +128,10 @@ internal class PhoneMedia(private val context: Context, private val send: (JSONO
         val packet = if (controller != null && state != null) describe(controller, state)
         else message("mediaState").put("available", false)
         val signature = packet.toString()
-        if (signature != lastPacket && send(packet)) lastPacket = signature
+        if (signature != lastPacket) {
+            changed(packet.takeIf { controller != null })
+            if (send(packet)) lastPacket = signature
+        }
     }
 
     private fun describe(controller: MediaController, state: PlaybackState): JSONObject {
@@ -188,7 +192,8 @@ internal class ComputerMedia(
     private var session: MediaSession? = null
     private var volumeProvider: VolumeProvider? = null
     private var lastArtwork: String? = null
-    private var artwork: Bitmap? = null
+    var artwork: Bitmap? = null
+        private set
 
     fun show(media: AndroidFeatures.RemoteMedia, encodedArtwork: String?) {
         val session = session ?: createSession().also { session = it }
@@ -197,10 +202,11 @@ internal class ComputerMedia(
             artwork = encodedArtwork?.let(::decodeArtwork)
         }
         updateVolume(session, media.volume?.takeIf { "volume" in media.actions })
+        val playbackSubtitle = listOf("Playing on Mac", media.artist).filter(String::isNotBlank).joinToString(" · ")
         session.setMetadata(MediaMetadata.Builder()
             .putString(MediaMetadata.METADATA_KEY_TITLE, media.title.ifBlank { "Mac playback" })
-            .putString(MediaMetadata.METADATA_KEY_ARTIST, media.artist)
-            .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, media.source)
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, playbackSubtitle)
+            .putString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE, playbackSubtitle)
             .apply {
                 if (media.duration >= 0) putLong(MediaMetadata.METADATA_KEY_DURATION, media.duration)
                 artwork?.let { putBitmap(MediaMetadata.METADATA_KEY_ART, it) }
@@ -211,14 +217,14 @@ internal class ComputerMedia(
                 if (media.playing) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
                 media.position,
                 if (media.playing) 1f else 0f,
-                SystemClock.elapsedRealtime(),
+                media.updatedAt,
             )
             .setActions(stateActions(media.actions)).build())
         session.isActive = true
 
         val controls = notifications.make("mac_media", "Mac playback", NotificationManager.IMPORTANCE_LOW)
             .setContentTitle(media.title.ifBlank { "Mac playback" })
-            .setContentText(listOf(media.artist, media.source).filter(String::isNotBlank).joinToString(" · "))
+            .setContentText(playbackSubtitle)
             .setOnlyAlertOnce(true)
         artwork?.let { controls.setLargeIcon(it) }
         val shortcuts = listOf("previous", if (media.playing) "pause" else "play", "next").filter(media.actions::contains)

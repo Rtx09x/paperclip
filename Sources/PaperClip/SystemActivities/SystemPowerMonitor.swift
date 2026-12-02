@@ -7,6 +7,7 @@ final class SystemPowerMonitor {
 
     private var runLoopSource: CFRunLoopSource?
     private var powerModeObserver: NSObjectProtocol?
+    private var refreshTask: Task<Void, Never>?
     // The callback refcon owns neither the monitor nor the source.
     private var callbackContext: UnsafeMutableRawPointer?
 
@@ -21,7 +22,7 @@ final class SystemPowerMonitor {
         if let source = IOPSNotificationCreateRunLoopSource({ context in
             guard let context else { return }
             let monitor = Unmanaged<CallbackContext>.fromOpaque(context).takeUnretainedValue().monitor
-            MainActor.assumeIsolated { monitor?.onChange?() }
+            MainActor.assumeIsolated { monitor?.scheduleRefresh() }
         }, context)?.takeRetainedValue() {
             callbackContext = context
             runLoopSource = source
@@ -30,13 +31,15 @@ final class SystemPowerMonitor {
             Unmanaged<CallbackContext>.fromOpaque(context).release()
         }
         powerModeObserver = NotificationCenter.default.addObserver(
-            forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main
+            forName: .NSProcessInfoPowerStateDidChange, object: ProcessInfo.processInfo, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.onChange?() }
+            MainActor.assumeIsolated { self?.scheduleRefresh() }
         }
     }
 
     func stop() {
+        refreshTask?.cancel()
+        refreshTask = nil
         if let runLoopSource {
             CFRunLoopSourceInvalidate(runLoopSource)
             self.runLoopSource = nil
@@ -48,6 +51,17 @@ final class SystemPowerMonitor {
         if let powerModeObserver {
             NotificationCenter.default.removeObserver(powerModeObserver)
             self.powerModeObserver = nil
+        }
+    }
+
+    private func scheduleRefresh() {
+        // Power-source and Low Power Mode notifications can describe the same adapter change.
+        refreshTask?.cancel()
+        refreshTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(240)) } catch { return }
+            guard let self else { return }
+            self.refreshTask = nil
+            self.onChange?()
         }
     }
 
@@ -76,6 +90,7 @@ final class SystemPowerMonitor {
     }
 
     deinit {
+        refreshTask?.cancel()
         if let runLoopSource { CFRunLoopSourceInvalidate(runLoopSource) }
         if let callbackContext { Unmanaged<CallbackContext>.fromOpaque(callbackContext).release() }
         if let powerModeObserver { NotificationCenter.default.removeObserver(powerModeObserver) }

@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import CoreGraphics
 import Foundation
 
 @MainActor
@@ -7,13 +8,21 @@ final class SystemActivities: ObservableObject {
     @Published private(set) var power: SystemPowerState?
     @Published private(set) var audio: SystemAudioState?
     @Published private(set) var media: SystemMediaState?
-    @Published private(set) var musicAccess: SystemMusicAccess = .disabled
+    @Published private(set) var mediaAccess: [SystemMediaSource: SystemMusicAccess] = [:]
+    var musicAccess: SystemMusicAccess { mediaAccess[.music] ?? .disabled }
     @Published private(set) var calendar = SystemCalendarState(
         selectedDay: Calendar.autoupdatingCurrent.startOfDay(for: Date())
     )
+    @Published private(set) var calendarLocationAccess: SystemCalendarLocationAccess = .inactive
     @Published private(set) var hud: SystemHUD?
-    @Published private(set) var nativeHUDKeyAccess: SystemHUDKeyAccess = .disabled
+    @Published private(set) var nativeHUDKeyAccess: SystemKeyAccess = .disabled
+    @Published private(set) var systemPlaybackKeyAccess: SystemKeyAccess = .disabled
+    var systemPlaybackControlsAvailable: Bool { systemPlaybackKeyAccess == .active }
+    @Published private(set) var keepAwakeActive = false
     @Published private(set) var systemSleeping = false
+    @Published private(set) var screenLocked = SystemActivities.isScreenLocked
+    @Published private(set) var focusSymbol: String?
+    @Published private(set) var focusAccess: SystemFocusAccess = .disabled
 
     var onPowerChange: ((SystemPowerState?) -> Void)?
     var onAudioChange: ((SystemAudioState?) -> Void)?
@@ -25,36 +34,78 @@ final class SystemActivities: ObservableObject {
     var onHardwareMute: (() -> Void)?
     var nativeHUDPresentationAvailable: (() -> Bool)?
 
-    private let brightnessMonitor = SystemBrightnessMonitor()
-    private let hudKeys = SystemHUDKeys()
+    private let hardwareFeedback: SystemHardwareFeedback
+    private let capsLockMonitor = SystemCapsLockMonitor()
+    private let focusMonitor = SystemFocusMonitor()
+    private let screenLockMonitor = SystemScreenLockMonitor()
+    private let keepAwake = SystemKeepAwake()
     private var nativeHUDKeysEnabled = false
+    private var volumeFeedbackEnabled = true
+    private var brightnessFeedbackEnabled = true
+    private var powerFeedbackEnabled = true
+    private var macLowBatteryThreshold = 20
+    private var capsLockIndicatorEnabled = false
+    private var screenLockFeedbackEnabled = false
+    private var screenLockSoundsEnabled = false
+    private var lockScreenPresentationEnabled = false
+    private var focusFeedbackEnabled = false
+    private var screenLockSound: NSSound?
+    private var keepAwakeEnabled = false
     private var userSessionActive = true
     private var activationObserver: NSObjectProtocol?
     private let powerMonitor = SystemPowerMonitor()
-    private let audioMonitor = SystemAudioMonitor()
+    private let audioMonitor: SystemAudioMonitor
     private let musicMonitor = SystemMusicMonitor()
     private let calendarMonitor = SystemCalendarMonitor()
+    private let hourlyChime = SystemHourlyChime()
+    private var hourlyChimeEnabled = false
     private var running = false
     private var powerEnabled = true
     private var audioEnabled = true
     private var mediaEnabled = false
+    private var systemPlaybackEnabled = false
     private var calendarEnabled = true
     private var hudEnabled = true
     private var rawMedia: SystemMediaState?
     private var previousLowPowerMode: Bool?
+    private var previousAudioOutput: SystemAudioOutput?
     private var lifecycleObservers: [NSObjectProtocol] = []
     private var hudTimer: Timer?
 
     init() {
-        hudKeys.onAccessChange = { [weak self] in self?.nativeHUDKeyAccess = $0 }
-        hudKeys.onPress = { [weak self] key, fineStep in
-            self?.routeHUDKey(key, fineStep: fineStep) ?? false
+        let audioMonitor = SystemAudioMonitor()
+        self.audioMonitor = audioMonitor
+        hardwareFeedback = SystemHardwareFeedback(audio: audioMonitor)
+        hardwareFeedback.onAccessChange = { [weak self] in self?.nativeHUDKeyAccess = $0 }
+        hardwareFeedback.onHardwareMute = { [weak self] in self?.onHardwareMute?() }
+        hardwareFeedback.canPresent = { [weak self] in self?.nativeHUDPresentationAvailable?() == true }
+        hardwareFeedback.onChange = { [weak self] in self?.showHardwareFeedback($0) }
+        capsLockMonitor.onChange = { [weak self] enabled in
+            self?.showHUD(enabled ? .capsLockOn : .capsLockOff, title: "Caps Lock", detail: enabled ? "On" : "Off")
+        }
+        focusMonitor.onAccessChange = { [weak self] access in
+            guard let self else { return }
+            self.focusAccess = access
+            self.focusSymbol = self.focusMonitor.currentMode.map { mode in
+                mode.symbolName.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) != nil ? $0 : nil } ?? "moon.fill"
+            }
+        }
+        focusMonitor.onModeChange = { [weak self] previous, current in
+            guard let self else { return }
+            let mode = current ?? previous
+            let supplied = mode?.symbolName
+            let symbol = supplied.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) != nil ? $0 : nil }
+            self.focusSymbol = current == nil ? nil : symbol ?? "moon.fill"
+            self.showHUD(.focus, title: mode?.name ?? "Focus", detail: current == nil ? "Off" : "On", symbol: symbol ?? "moon.fill")
+        }
+        screenLockMonitor.onChange = { [weak self] locked in
+            self?.screenLockChanged(locked: locked)
         }
         powerMonitor.onChange = { [weak self] in self?.refreshPower() }
         audioMonitor.onChange = { [weak self] in self?.refreshAudio() }
         musicMonitor.onChange = { [weak self] state, access in
             guard let self else { return }
-            if musicAccess != access { musicAccess = access }
+            if mediaAccess != access { mediaAccess = access }
             rawMedia = state
             refreshMedia()
         }
@@ -64,6 +115,7 @@ final class SystemActivities: ObservableObject {
             onCalendarChange?(state)
         }
         calendarMonitor.onReminder = { [weak self] reminder in self?.onCalendarReminder?(reminder) }
+        calendarMonitor.onLocationAccessChanged = { [weak self] access in self?.calendarLocationAccess = access }
     }
 
     func start() {
@@ -83,12 +135,21 @@ final class SystemActivities: ObservableObject {
             },
             center.addObserver(forName: NSWorkspace.sessionDidBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.updateUserSession(active: true) }
+            },
+            center.addObserver(forName: NSWorkspace.didDeactivateApplicationNotification, object: nil, queue: .main) { [weak self] notification in
+                let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                guard app?.bundleIdentifier == "com.apple.systempreferences" else { return }
+                MainActor.assumeIsolated { self?.refreshKeyAccess() }
             }
         ]
         activationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.hudKeys.refreshAccess() }
+            MainActor.assumeIsolated {
+                self?.refreshKeyAccess()
+                self?.capsLockMonitor.refreshAccess()
+                self?.focusMonitor.refresh()
+            }
         }
 
         if powerEnabled {
@@ -100,14 +161,21 @@ final class SystemActivities: ObservableObject {
             refreshAudio()
         }
         if mediaEnabled { musicMonitor.start() }
+        refreshSystemPlaybackAccess()
         refreshHUDKeyRouting()
+        refreshNotchFeedbackMonitors()
+        refreshKeepAwake()
         if calendarEnabled { calendarMonitor.start() }
+        refreshHourlyChime()
     }
 
     func stop() {
         guard running else { return }
         running = false
+        refreshSystemPlaybackAccess()
         refreshHUDKeyRouting()
+        refreshNotchFeedbackMonitors()
+        refreshKeepAwake()
 
         lifecycleObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         lifecycleObservers.removeAll()
@@ -118,8 +186,10 @@ final class SystemActivities: ObservableObject {
         powerMonitor.stop()
         previousLowPowerMode = nil
         audioMonitor.stop()
+        previousAudioOutput = nil
         musicMonitor.stop()
         calendarMonitor.stop()
+        refreshHourlyChime()
         dismissHUD()
         updatePower(nil)
         updateAudio(nil)
@@ -144,7 +214,7 @@ final class SystemActivities: ObservableObject {
             powerMonitor.stop()
             previousLowPowerMode = nil
             updatePower(nil)
-            if let kind = hud?.kind, [.charging, .battery, .lowPowerMode].contains(kind) { dismissHUD() }
+            if hud?.kind.isPowerFeedback == true { dismissHUD() }
         }
     }
 
@@ -152,11 +222,13 @@ final class SystemActivities: ObservableObject {
         guard enabled != audioEnabled else { return }
         audioEnabled = enabled
         guard running else { return }
+        refreshHUDKeyRouting()
         if enabled {
             audioMonitor.start()
             refreshAudio()
         } else {
             audioMonitor.stop()
+            previousAudioOutput = nil
             updateAudio(nil)
             if let kind = hud?.kind, [.volume, .audioOutput].contains(kind) { dismissHUD() }
         }
@@ -173,11 +245,44 @@ final class SystemActivities: ObservableObject {
         }
     }
 
+    func setSystemPlaybackEnabled(_ enabled: Bool) {
+        guard enabled != systemPlaybackEnabled else { return }
+        systemPlaybackEnabled = enabled
+        refreshSystemPlaybackAccess()
+    }
+
+    func requestSystemPlaybackAccess() {
+        guard mayUseSystemPlaybackKeys else { return }
+        SystemPlaybackKeys.requestAccess()
+        refreshSystemPlaybackAccess()
+    }
+
+    func performSystemPlaybackCommand(_ command: SystemPlaybackCommand) {
+        guard mayUseSystemPlaybackKeys else { return }
+        SystemPlaybackKeys.post(command)
+        refreshSystemPlaybackAccess()
+    }
+
+    private var mayUseSystemPlaybackKeys: Bool {
+        running && systemPlaybackEnabled && userSessionActive && !systemSleeping
+    }
+
+    private func refreshSystemPlaybackAccess() {
+        let access = mayUseSystemPlaybackKeys ? SystemPlaybackKeys.access : .disabled
+        if systemPlaybackKeyAccess != access { systemPlaybackKeyAccess = access }
+    }
+
+    private func refreshKeyAccess() {
+        hardwareFeedback.refreshAccess()
+        refreshSystemPlaybackAccess()
+    }
+
     func setCalendarEnabled(_ enabled: Bool) {
         guard enabled != calendarEnabled else { return }
         calendarEnabled = enabled
         guard running else { return }
         if enabled {
+            calendarMonitor.setSleeping(systemSleeping)
             calendarMonitor.start()
         } else {
             calendarMonitor.stop()
@@ -189,69 +294,172 @@ final class SystemActivities: ObservableObject {
         refreshHUDKeyRouting()
     }
 
-    func requestNativeHUDKeyAccess() { hudKeys.requestAccess() }
+    func requestNativeHUDKeyAccess() { hardwareFeedback.requestAccess() }
 
     func setHUDEnabled(_ enabled: Bool) {
+        guard enabled != hudEnabled else { return }
         hudEnabled = enabled
         refreshHUDKeyRouting()
+        refreshNotchFeedbackMonitors()
         if !enabled { dismissHUD() }
     }
 
+    func setSystemEventFeedback(volume: Bool, brightness: Bool, power: Bool, lowBatteryThreshold: Int) {
+        volumeFeedbackEnabled = volume
+        brightnessFeedbackEnabled = brightness
+        powerFeedbackEnabled = power
+        macLowBatteryThreshold = min(50, max(5, lowBatteryThreshold))
+        refreshHUDKeyRouting()
+        if let kind = hud?.kind, !allowsFeedback(for: kind) { dismissHUD() }
+    }
+
+    private func allowsFeedback(for kind: SystemHUD.Kind) -> Bool {
+        switch kind {
+        case .volume, .audioOutput: return volumeFeedbackEnabled
+        case .brightness: return brightnessFeedbackEnabled
+        case .powerConnected, .powerDisconnected, .charging, .battery, .lowPowerMode: return powerFeedbackEnabled
+        default: return true
+        }
+    }
+
+    func setCapsLockIndicatorEnabled(_ enabled: Bool) {
+        guard enabled != capsLockIndicatorEnabled else { return }
+        capsLockIndicatorEnabled = enabled
+        refreshNotchFeedbackMonitors()
+    }
+
+    func setScreenLockFeedbackEnabled(_ enabled: Bool) {
+        guard enabled != screenLockFeedbackEnabled else { return }
+        screenLockFeedbackEnabled = enabled
+        refreshNotchFeedbackMonitors()
+    }
+
+    func setScreenLockSoundsEnabled(_ enabled: Bool) {
+        guard enabled != screenLockSoundsEnabled else { return }
+        screenLockSoundsEnabled = enabled
+        refreshNotchFeedbackMonitors()
+    }
+
+    func setFocusFeedbackEnabled(_ enabled: Bool) {
+        guard enabled != focusFeedbackEnabled else { return }
+        focusFeedbackEnabled = enabled
+        refreshNotchFeedbackMonitors()
+    }
+
+    func refreshFocusAccess() { focusMonitor.refresh() }
+
+    func setLockScreenPresentationEnabled(_ enabled: Bool) {
+        guard enabled != lockScreenPresentationEnabled else { return }
+        lockScreenPresentationEnabled = enabled
+        if enabled { screenLocked = Self.isScreenLocked }
+        refreshNotchFeedbackMonitors()
+    }
+
+    static var isScreenLocked: Bool {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return session?["CGSSessionScreenIsLocked"] as? Bool == true
+    }
+
+    func setKeepAwakeEnabled(_ enabled: Bool) {
+        keepAwakeEnabled = enabled
+        refreshKeepAwake()
+    }
+
+    private func refreshNotchFeedbackMonitors() {
+        let capsLockActive = running && hudEnabled && capsLockIndicatorEnabled && userSessionActive && !systemSleeping
+        let screenLockActive = running && hudEnabled && screenLockFeedbackEnabled
+        let focusActive = running && hudEnabled && focusFeedbackEnabled && userSessionActive && !systemSleeping
+        capsLockMonitor.setEnabled(capsLockActive)
+        focusMonitor.setEnabled(focusActive)
+        screenLockMonitor.setEnabled(screenLockActive || (running && (screenLockSoundsEnabled || lockScreenPresentationEnabled)))
+        if !running || !screenLockSoundsEnabled || !userSessionActive || systemSleeping {
+            screenLockSound?.stop()
+            screenLockSound = nil
+        }
+
+        switch hud?.kind {
+        case .capsLockOn, .capsLockOff:
+            if !capsLockActive { dismissHUD() }
+        case .screenLocked, .screenUnlocked:
+            if !screenLockActive || !userSessionActive { dismissHUD() }
+        case .focus:
+            if !focusActive { dismissHUD() }
+        default:
+            break
+        }
+    }
+
+    private func screenLockChanged(locked: Bool) {
+        if screenLocked != locked { screenLocked = locked }
+        guard running, userSessionActive, !systemSleeping else { return }
+        if screenLockFeedbackEnabled {
+            showHUD(locked ? .screenLocked : .screenUnlocked, title: "Screen", detail: locked ? "Locked" : "Unlocked")
+        }
+        if screenLockSoundsEnabled {
+            screenLockSound?.stop()
+            let sound = NSSound(named: locked ? "Tink" : "Pop")?.copy() as? NSSound
+            sound?.volume = 0.35
+            sound?.play()
+            screenLockSound = sound
+        }
+    }
+
+    private func refreshKeepAwake() {
+        let active = keepAwake.setEnabled(running && keepAwakeEnabled)
+        if active != keepAwakeActive { keepAwakeActive = active }
+    }
+
     private func refreshHUDKeyRouting() {
-        let shouldRoute = running && hudEnabled && userSessionActive && !systemSleeping && nativeHUDKeysEnabled
-        hudKeys.setEnabled(shouldRoute)
-        if !shouldRoute { brightnessMonitor.stop() }
+        let active = running && hudEnabled && userSessionActive && !systemSleeping && nativeHUDKeysEnabled
+        hardwareFeedback.configure(
+            volume: active && audioEnabled && volumeFeedbackEnabled,
+            brightness: active && brightnessFeedbackEnabled
+        )
     }
 
     private func updateUserSession(active: Bool) {
         userSessionActive = active
+        refreshSystemPlaybackAccess()
         refreshHUDKeyRouting()
+        refreshNotchFeedbackMonitors()
+        refreshHourlyChime()
     }
 
-    private func routeHUDKey(_ key: SystemHUDKeys.Key, fineStep: Bool) -> Bool {
-        guard running, hudEnabled, userSessionActive, !systemSleeping, nativeHUDKeysEnabled else { return false }
-        if key == .mute {
-            DispatchQueue.main.async { [weak self] in self?.onHardwareMute?() }
-        }
-        guard nativeHUDPresentationAvailable?() == true else { return false }
-
-        if key.isBrightness {
-            guard let brightness = brightnessMonitor.adjust(increasing: key == .brightnessUp, fineStep: fineStep) else {
-                return false
-            }
-            DispatchQueue.main.async { [weak self] in
-                guard let self, running, nativeHUDKeysEnabled, userSessionActive else { return }
-                showHUD(.brightness, title: "Brightness",
-                        detail: brightness.formatted(.percent.precision(.fractionLength(0))), fraction: brightness)
-            }
-            return true
-        }
-
-        guard audioEnabled else { return false }
-        let current: SystemAudioState?
-        if key == .mute {
-            current = audioMonitor.toggleVerifiedMute()
-        } else {
-            guard let before = audioMonitor.read(), let existing = before.volume else { return false }
-            let target = SystemHUDKeys.steppedLevel(existing, increasing: key == .volumeUp, fineStep: fineStep)
-            current = audioMonitor.setVerifiedVolume(target, from: before)
-        }
-        guard let current else { return false }
-        DispatchQueue.main.async { [weak self] in
-            guard let self, running, nativeHUDKeysEnabled, userSessionActive else { return }
+    private func showHardwareFeedback(_ change: SystemHardwareFeedback.Change) {
+        switch change {
+        case .brightness(let level):
+            showHUD(.brightness, title: "Brightness",
+                    detail: level.formatted(.percent.precision(.fractionLength(0))), fraction: level)
+        case .volume(let current):
             refreshAudio()
             showVolumeHUD(audio ?? current)
         }
-        return true
     }
 
-    func requestMusicAccess() async { await musicMonitor.requestAccess() }
+    func requestMusicAccess(source: SystemMediaSource = .music) async {
+        await musicMonitor.requestAccess(for: source)
+    }
     func openMusic() { musicMonitor.open() }
 
     func requestCalendarAccess() async { await calendarMonitor.requestAccess() }
     func selectCalendarDay(_ date: Date) { calendarMonitor.selectDay(date) }
     func selectCalendars(_ ids: Set<String>?) { calendarMonitor.selectCalendars(ids) }
-    func setCalendarRemindersEnabled(_ enabled: Bool) { calendarMonitor.setRemindersEnabled(enabled) }
+    func setCalendarRemindersEnabled(_ enabled: Bool) {
+        setCalendarAlertOptions(SystemCalendarAlertOptions(baseReminders: enabled))
+    }
+
+    func setCalendarAlertOptions(_ options: SystemCalendarAlertOptions) { calendarMonitor.setAlertOptions(options) }
+    func requestCalendarLocationAccess() { calendarMonitor.requestLocationAccess() }
+
+    func setHourlyChimeEnabled(_ enabled: Bool) {
+        guard enabled != hourlyChimeEnabled else { return }
+        hourlyChimeEnabled = enabled
+        refreshHourlyChime()
+    }
+
+    private func refreshHourlyChime() {
+        hourlyChime.setEnabled(running && hourlyChimeEnabled && !systemSleeping && userSessionActive)
+    }
 
     func performMediaAction(_ action: String, position: Int64? = nil, volume: Int? = nil) {
         guard running, !systemSleeping, let media else { return }
@@ -267,7 +475,7 @@ final class SystemActivities: ObservableObject {
              "repeat" where media.repeatMode != nil,
              "favorite" where media.favorite != nil:
             musicMonitor.perform(action, position: nil)
-        case "play", "pause", "next", "previous":
+        case "toggle", "play", "pause", "next", "previous":
             guard media.actions.contains(action) else { return }
             musicMonitor.perform(action, position: nil)
         default:
@@ -281,7 +489,6 @@ final class SystemActivities: ObservableObject {
         let updated = audioMonitor.setVolume(fraction)
         if updated {
             refreshAudio()
-            if let audio { showVolumeHUD(audio) }
         }
         return updated
     }
@@ -289,15 +496,19 @@ final class SystemActivities: ObservableObject {
     private func updateSleep(_ sleeping: Bool) {
         guard running, systemSleeping != sleeping else { return }
         systemSleeping = sleeping
+        refreshSystemPlaybackAccess()
         refreshHUDKeyRouting()
+        refreshNotchFeedbackMonitors()
         onSleepChange?(sleeping)
         musicMonitor.setSleeping(sleeping)
+        calendarMonitor.setSleeping(sleeping)
+        refreshHourlyChime()
         if sleeping {
             dismissHUD()
         } else {
+            refreshKeepAwake()
             refreshPower()
             refreshAudio()
-            calendarMonitor.refresh()
         }
     }
 
@@ -310,14 +521,10 @@ final class SystemActivities: ObservableObject {
         previousLowPowerMode = lowPowerMode
         updatePower(current)
 
-        if let previous, let current,
-           previous.onACPower != current.onACPower || previous.charging != current.charging {
-            let title = current.charging ? "Charging" : current.onACPower ? "Power connected" : "On battery"
-            showHUD(.charging, title: title, detail: "\(current.level)%", fraction: Double(current.level) / 100)
-        } else if lowPowerModeChanged {
-            showHUD(.lowPowerMode, title: lowPowerMode ? "Low Power Mode on" : "Low Power Mode off")
-        } else if let previous, let current, previous.level > 20, current.level <= 20, !current.onACPower {
-            showHUD(.battery, title: "Low battery", detail: "\(current.level)%", fraction: Double(current.level) / 100)
+        if let event = SystemPowerFeedback.event(previous: previous, current: current,
+                                                 lowPowerModeChanged: lowPowerModeChanged, lowPowerMode: lowPowerMode,
+                                                 threshold: macLowBatteryThreshold) {
+            showHUD(event)
         }
     }
 
@@ -329,13 +536,14 @@ final class SystemActivities: ObservableObject {
 
     private func refreshAudio() {
         guard running, audioEnabled, !systemSleeping else { return }
-        let previous = audio
         let current = audioMonitor.read()
         updateAudio(current)
 
-        guard let previous, let current, previous != current else { return }
-        if previous.outputName != current.outputName {
-            showHUD(.audioOutput, title: current.outputName)
+        guard let output = current?.output else { return }
+        let previous = previousAudioOutput
+        previousAudioOutput = output
+        if let previous, previous != output, userSessionActive {
+            showHUD(.audioOutput, title: output.name, detail: output.kind.detail)
         }
     }
 
@@ -363,10 +571,13 @@ final class SystemActivities: ObservableObject {
         onMediaChange?(current)
     }
 
-    private func showHUD(_ kind: SystemHUD.Kind, title: String, detail: String? = nil, fraction: Double? = nil) {
-        guard hudEnabled, !systemSleeping else { return }
+    private func showHUD(_ kind: SystemHUD.Kind, title: String, detail: String? = nil, fraction: Double? = nil, symbol: String? = nil) {
+        showHUD(SystemHUD(kind: kind, title: title, detail: detail, fraction: fraction, symbol: symbol))
+    }
+
+    private func showHUD(_ value: SystemHUD) {
+        guard hudEnabled, !systemSleeping, allowsFeedback(for: value.kind) else { return }
         hudTimer?.invalidate()
-        let value = SystemHUD(kind: kind, title: title, detail: detail, fraction: fraction)
         hud = value
         onHUDChange?(value)
 

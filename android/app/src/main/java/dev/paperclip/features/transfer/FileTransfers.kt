@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Base64
+import dev.paperclip.connection.SecureFrames
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.util.UUID
@@ -100,7 +101,7 @@ class FileTransfers(context: Context, private val send: (JSONObject) -> Boolean)
         }
     }
 
-    fun share(uri: Uri) { enqueue { prepare(uri) } }
+    fun share(uri: Uri, photoRequestId: String? = null) { enqueue { prepare(uri, photoRequestId = photoRequestId) } }
     fun scanOutbox() { enqueue { refreshOutbox() } }
 
     fun onMessage(message: JSONObject): Boolean {
@@ -145,6 +146,14 @@ class FileTransfers(context: Context, private val send: (JSONObject) -> Boolean)
             }
             changed()
             if (isConnected) refreshOutbox()
+        }
+    }
+
+    fun clearHistory(ids: Set<String>) {
+        enqueue {
+            // Keep bounded protocol receipts so a reconnect cannot deliver the same file twice.
+            ids.forEach { id -> records[id]?.takeIf { it.terminal }?.historyCleared = true }
+            changed()
         }
     }
 
@@ -225,10 +234,11 @@ class FileTransfers(context: Context, private val send: (JSONObject) -> Boolean)
         owner.shutdown()
     }
 
-    private fun prepare(uri: Uri, signature: String? = null): Boolean {
+    private fun prepare(uri: Uri, signature: String? = null, photoRequestId: String? = null): Boolean {
         if (records.values.count { !it.terminal } >= 64) return false
         val id = UUID.randomUUID().toString()
         val record = TransferRecord(TransferEntry(id, "Shared file", 0, 0, TransferDirection.OUTGOING, TransferStatus.PREPARING))
+        record.photoRequestId = photoRequestId
         records[id] = record
         if (signature != null) {
             outbox.mark(uri, signature)
@@ -293,6 +303,7 @@ class FileTransfers(context: Context, private val send: (JSONObject) -> Boolean)
             "fileEnd" -> if (incoming) finishReceiving(record, message)
             "fileComplete" -> if (!incoming && record.offered) {
                 record.entry = record.entry.copy(status = TransferStatus.COMPLETED, bytes = record.entry.size)
+                record.photoRequestId = null
                 changed()
                 store.removeStage(id)
                 if (watchOutbox) outbox.schedule()
@@ -322,6 +333,9 @@ class FileTransfers(context: Context, private val send: (JSONObject) -> Boolean)
                 transmit("fileReject", id)
                 return
             }
+            if (existing.entry.status != TransferStatus.TRANSFERRING) {
+                existing.binaryChunks = message.opt("binaryChunks") == true
+            }
             when (existing.entry.status) {
                 TransferStatus.COMPLETED -> acknowledgeCompletion(existing)
                 TransferStatus.CANCELED, TransferStatus.FAILED -> transmit("fileCancel", id)
@@ -340,6 +354,7 @@ class FileTransfers(context: Context, private val send: (JSONObject) -> Boolean)
         }
         val record = TransferRecord(TransferEntry(id, normalized, size, 0, TransferDirection.INCOMING,
             TransferStatus.AWAITING_ACCEPTANCE))
+        record.binaryChunks = message.opt("binaryChunks") == true
         records[id] = record
         changed()
         if (automatic) approve(record)
@@ -361,7 +376,10 @@ class FileTransfers(context: Context, private val send: (JSONObject) -> Boolean)
             val offset = store.length(record.id)
             record.entry = record.entry.copy(bytes = offset, status = TransferStatus.TRANSFERRING)
             changed()
-            if (!transmit("fileAccept", record.id) { put("offset", offset) }) {
+            if (!transmit("fileAccept", record.id) {
+                put("offset", offset)
+                if (record.binaryChunks) put("binaryChunks", true)
+            }) {
                 record.status(TransferStatus.QUEUED)
                 changed()
             }
@@ -380,6 +398,8 @@ class FileTransfers(context: Context, private val send: (JSONObject) -> Boolean)
         if (!transmit("fileOffer", record.id) {
             put("name", entry.name)
             put("size", entry.size)
+            put("binaryChunks", true)
+            record.photoRequestId?.let { put("photoRequestId", it) }
         }) {
             record.status(TransferStatus.QUEUED)
         }
@@ -394,6 +414,7 @@ class FileTransfers(context: Context, private val send: (JSONObject) -> Boolean)
         }
         if (record.entry.status == TransferStatus.TRANSFERRING && !record.sentEnd && offset <= record.entry.bytes) return
         record.sentEnd = false
+        record.binaryChunks = message.opt("binaryChunks") == true
         record.remotePause = false
         record.entry = record.entry.copy(bytes = offset, status = TransferStatus.TRANSFERRING)
         changed()
@@ -407,11 +428,13 @@ class FileTransfers(context: Context, private val send: (JSONObject) -> Boolean)
         } ?: return
         val entry = record.entry
         val session = generation.get()
+        val binary = record.binaryChunks
+        val chunkSize = if (binary) SecureFrames.BINARY_CHUNK_SIZE else FILE_CHUNK_SIZE
         writing = true
         sender.execute {
             val result = runCatching {
                 val remaining = entry.size - entry.bytes
-                val count = minOf(FILE_CHUNK_SIZE.toLong(), remaining).toInt()
+                val count = minOf(chunkSize.toLong(), remaining).toInt()
                 if (generation.get() != session || closed) return@runCatching null
                 if (count == 0) {
                     val hash = requireNotNull(record.sha256)
@@ -424,7 +447,7 @@ class FileTransfers(context: Context, private val send: (JSONObject) -> Boolean)
                     }
                     if (generation.get() == session && !closed && transmit("fileChunk", entry.id) {
                         put("offset", entry.bytes)
-                        put("data", Base64.encodeToString(data, Base64.NO_WRAP))
+                        put("data", if (binary) data else Base64.encodeToString(data, Base64.NO_WRAP))
                     }) count else null
                 }
             }
@@ -455,12 +478,14 @@ class FileTransfers(context: Context, private val send: (JSONObject) -> Boolean)
         if (entry.status != TransferStatus.TRANSFERRING || !record.approved || record.id in finalizing) return
         try {
             val offset = message.exactCount("offset")
-            val encoded = message.opt("data") as? String
-            if (offset == null || offset > entry.size || encoded == null || encoded.length !in 4..MAX_BASE64 ||
-                !base64Pattern.matches(encoded)) throw IOException("The peer sent an invalid file chunk")
-            val data = Base64.decode(encoded, Base64.NO_WRAP)
-            if (data.isEmpty() || data.size > FILE_CHUNK_SIZE || data.size > entry.size - offset) {
-                throw IOException("The peer sent an invalid file chunk length")
+            val data = when (val payload = message.opt("data")) {
+                is ByteArray -> payload.takeIf { record.binaryChunks && it.size <= SecureFrames.BINARY_CHUNK_SIZE }
+                is String -> payload.takeIf { it.length in 4..MAX_BASE64 && base64Pattern.matches(it) }
+                    ?.let { Base64.decode(it, Base64.NO_WRAP) }?.takeIf { it.size <= FILE_CHUNK_SIZE }
+                else -> null
+            }
+            if (offset == null || offset > entry.size || data == null || data.isEmpty() || data.size > entry.size - offset) {
+                throw IOException("The peer sent an invalid file chunk")
             }
             val end = offset + data.size
             if (end <= entry.bytes) return
@@ -482,23 +507,14 @@ class FileTransfers(context: Context, private val send: (JSONObject) -> Boolean)
         }
         val interrupted = AtomicBoolean()
         finalizing[record.id] = interrupted
-        finishing.execute {
-            val hash = runCatching {
-                store.stage(record.id).inputStream().buffered().use { it.sha256 { interrupted.get() || closed } }
-            }
-            enqueue {
-                if (finalizing[record.id] !== interrupted) return@enqueue
-                try {
-                    if (hash.getOrThrow() != sha) throw IOException("The file did not pass its integrity check")
-                    record.sha256 = sha
-                    record.commitName = destinationName(record)
-                    record.commitUri = store.newDestination(record)
-                    save()
-                    copyDestination(record, interrupted)
-                } catch (error: Exception) {
-                    end(record, TransferStatus.FAILED, "fileCancel", errorMessage(error))
-                }
-            }
+        try {
+            record.sha256 = sha
+            record.commitName = destinationName(record)
+            record.commitUri = store.newDestination(record)
+            save()
+            copyDestination(record, interrupted)
+        } catch (error: Exception) {
+            end(record, TransferStatus.FAILED, "fileCancel", errorMessage(error))
         }
     }
 
@@ -579,6 +595,7 @@ class FileTransfers(context: Context, private val send: (JSONObject) -> Boolean)
 
     private fun end(record: TransferRecord, status: TransferStatus, message: String? = null, error: String? = null) {
         record.entry = record.entry.copy(status = status, error = error)
+        record.photoRequestId = null
         stopFinalizing(record)
         changed()
         val canceled = preparing[record.id]
@@ -594,7 +611,7 @@ class FileTransfers(context: Context, private val send: (JSONObject) -> Boolean)
         }
     }
 
-    private fun refreshOutbox() = outbox.scan(folder.takeIf { watchOutbox }, ::prepare)
+    private fun refreshOutbox() = outbox.scan(folder.takeIf { watchOutbox }) { uri, signature -> prepare(uri, signature) }
 
     private fun changed() {
         val terminal = records.values.filter { it.terminal && !it.pendingCancellation }
@@ -621,7 +638,7 @@ class FileTransfers(context: Context, private val send: (JSONObject) -> Boolean)
     }
 
     private fun publish() {
-        entries = records.values.map(TransferRecord::entry).asReversed()
+        entries = records.values.filterNot { it.historyCleared }.map(TransferRecord::entry).asReversed()
         if (notificationPending.compareAndSet(false, true)) main.post(notifyChanges)
     }
 

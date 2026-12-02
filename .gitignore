@@ -8,3 +8,9 @@
 /android/local.properties
 /android/**/build/
 /dist/
+
+# Private signing material
+*.jks
+*.keystore
+*.p12
+*.pfx

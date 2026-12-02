@@ -12,16 +12,22 @@ protocol LinkByteStream: AnyObject {
 @MainActor
 final class LinkTCPStream: LinkByteStream {
     private let connection: NWConnection
+    private(set) var localIPv4Address: String?
 
     init(_ connection: NWConnection) {
         self.connection = connection
     }
 
     func start(whenReady: @escaping () -> Void, onClose: @escaping () -> Void) {
-        connection.stateUpdateHandler = { state in
+        connection.stateUpdateHandler = { [weak self] state in
             MainActor.assumeIsolated {
                 switch state {
-                case .ready: whenReady()
+                case .ready:
+                    if case let .hostPort(host, _)? = self?.connection.currentPath?.localEndpoint,
+                       case let .ipv4(address) = host {
+                        self?.localIPv4Address = address.debugDescription
+                    }
+                    whenReady()
                 case .failed, .cancelled: onClose()
                 default: break
                 }

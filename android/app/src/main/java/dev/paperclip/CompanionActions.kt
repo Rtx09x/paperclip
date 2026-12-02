@@ -1,10 +1,11 @@
 package dev.paperclip
 
 import android.Manifest
-import android.app.AlertDialog
+import android.app.NotificationManager
 import android.app.StatusBarManager
 import android.bluetooth.BluetoothManager
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.drawable.Icon
@@ -12,61 +13,42 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.text.InputType
-import android.view.View
-import android.widget.EditText
 
 private const val NOTIFICATION_PERMISSION = 41
 private const val CALL_PERMISSION = 42
 internal const val BLUETOOTH_PERMISSION = 43
 
 internal fun MainActivity.showSendLinkDialog() {
-    val field = EditText(this).apply {
-        hint = "https://"
-        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-    }
-    val frame = ui.column().apply {
-        setPadding(ui.dp(20), 0, ui.dp(20), 0)
-        addView(field)
-    }
-    val dialog = AlertDialog.Builder(this).setTitle("Open a link on Mac")
-        .setView(frame)
-        .setNegativeButton("Cancel", null)
-        .setPositiveButton("Open on Mac", null)
-        .create()
-    dialog.setOnShowListener {
-        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            val text = field.text.toString().trim()
-            val url = Uri.parse(text)
-            if (!url.scheme.equals("http", true) && !url.scheme.equals("https", true) || url.host.isNullOrBlank()) {
-                field.error = "Enter an HTTP or HTTPS link"
-            } else if (service?.features?.sendLink(text) == true) {
+    promptForText(
+        "Open a link on Mac", "Paste a web address to open it in your Mac’s browser.",
+        "https://", "Open on Mac", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
+    ) { text ->
+        val url = selectedWebLink(text)
+        when {
+            url == null -> "Enter a valid web address."
+            service?.features?.sendLink(url.toString()) != true -> "Check your connection and try again."
+            else -> {
                 message("Sent link to Mac")
-                dialog.dismiss()
-            } else {
-                message("Couldn’t send. Check your connection and try again.")
+                null
             }
         }
     }
-    dialog.show()
 }
 
 internal fun MainActivity.showPairingAddressDialog() {
-    val field = EditText(this).apply {
-        hint = "paperclip://pair?…"
-        inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-        isSaveEnabled = false
+    promptForText(
+        "Enter pairing address", "Copy the pairing code from PaperClip on your Mac and paste it here.",
+        "paperclip://pair?…", "Pair",
+        InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
+        privateInput = true,
+    ) { text ->
+        if (dev.paperclip.connection.PairingTicket.parse(text) == null) {
+            "Get a fresh pairing address from your Mac."
+        } else {
+            pair(text)
+            null
+        }
     }
-    val frame = ui.column().apply {
-        setPadding(ui.dp(20), 0, ui.dp(20), 0)
-        addView(field)
-    }
-    AlertDialog.Builder(this).setTitle("Enter pairing address")
-        .setMessage("Copy the pairing address from PaperClip on your Mac and paste it here.")
-        .setView(frame)
-        .setNegativeButton("Cancel", null)
-        .setPositiveButton("Pair") { _, _ -> pair(field.text.toString()) }
-        .show()
 }
 
 internal fun MainActivity.offerClipboardTile() {
@@ -88,23 +70,43 @@ internal fun MainActivity.openNotificationSettings() {
         .putExtra(Settings.EXTRA_APP_PACKAGE, packageName), null, "Notification settings are unavailable.")
 }
 
-internal fun MainActivity.offerNotificationPermission() {
+internal fun MainActivity.openApplicationSettings() {
+    startExternal(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)),
+        error = "App settings are unavailable.")
+}
+
+internal fun MainActivity.canShowNotifications(): Boolean =
+    getSystemService(NotificationManager::class.java).areNotificationsEnabled()
+
+internal fun MainActivity.enableCompanionNotifications() {
     if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_PERMISSION)
+        requestCompanionPermissions(NOTIFICATION_PERMISSION, arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+    } else {
+        openNotificationSettings()
     }
 }
 
 internal fun MainActivity.requestCallPermissions() {
     val grants = arrayOf(Manifest.permission.READ_PHONE_STATE, Manifest.permission.ANSWER_PHONE_CALLS)
-    val missing = grants.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-    if (missing.isEmpty()) service?.features?.refreshPermissions()
-    else requestPermissions(missing.toTypedArray(), CALL_PERMISSION)
+    if (!requestCompanionPermissions(CALL_PERMISSION, grants)) service?.features?.refreshPermissions()
 }
 
 internal fun MainActivity.requestBluetoothPermissions() {
-    val missing = bluetoothPermissions().filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
-    if (missing.isEmpty()) service?.refreshBluetoothFallback()
-    else requestPermissions(missing.toTypedArray(), BLUETOOTH_PERMISSION)
+    if (!requestCompanionPermissions(BLUETOOTH_PERMISSION, bluetoothPermissions())) service?.refreshBluetoothFallback()
+}
+
+private fun MainActivity.requestCompanionPermissions(request: Int, grants: Array<String>): Boolean {
+    val missing = grants.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+    if (missing.isEmpty()) return false
+    val history = getSharedPreferences("permission_requests", Context.MODE_PRIVATE)
+    val requestable = missing.filter { !history.getBoolean(it, false) || shouldShowRequestPermissionRationale(it) }
+    if (requestable.isEmpty()) {
+        openApplicationSettings()
+    } else {
+        history.edit().apply { requestable.forEach { putBoolean(it, true) } }.apply()
+        requestPermissions(requestable.toTypedArray(), request)
+    }
+    return true
 }
 
 internal fun MainActivity.hasBluetoothPermissions(): Boolean =

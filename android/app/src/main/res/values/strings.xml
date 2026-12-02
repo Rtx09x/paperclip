@@ -7,4 +7,5 @@
     <string name="widget_clipboard">Clipboard</string>
     <string name="widget_transfers">Transfers</string>
     <string name="open_on_mac">Open on Mac</string>
+    <string name="copy_to_mac">Copy to Mac</string>
 </resources>

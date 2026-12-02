@@ -12,6 +12,7 @@ internal class TcpDialer(
     private val endpoints: List<Endpoint>,
     private val secret: ByteArray,
     private val localName: String,
+    private val bluetoothHint: Endpoint? = null,
 ) : Closeable {
     private var closed = false
     private var socket: Socket? = null
@@ -19,7 +20,10 @@ internal class TcpDialer(
     fun connect(): OpenLink? {
         val available = localNetworks.current()
         for (endpoint in endpoints) {
-            val networks = (listOfNotNull(endpoint.network) + available + listOf(null)).distinct()
+            // Android hotspot interfaces need not appear in ConnectivityManager's list.
+            val routes = if (endpoint == bluetoothHint) listOf(null) + available
+                else listOfNotNull(endpoint.network) + available + listOf(null)
+            val networks = routes.distinct()
             for (network in networks) {
                 if (isClosed()) return null
                 val addresses = runCatching {
@@ -84,6 +88,7 @@ internal class OpenLink(
     val network: Network? = null,
     val endpoint: Endpoint? = null,
     val localAddress: InetAddress? = null,
+    val readRssi: (() -> Int?)? = null,
 ) : Closeable {
     fun usesNetwork(candidate: Network, addresses: Set<InetAddress>): Boolean =
         transport == ConnectionTransport.WIFI &&

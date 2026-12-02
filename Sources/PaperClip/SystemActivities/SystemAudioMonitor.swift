@@ -1,6 +1,7 @@
 import AudioToolbox
 import CoreAudio
 import Foundation
+import IOKit.audio
 
 @MainActor
 final class SystemAudioMonitor {
@@ -18,27 +19,32 @@ final class SystemAudioMonitor {
     }
 
     private let system = AudioObjectID(kAudioObjectSystemObject)
+    private var listening = false
     private var defaultOutputListener: Registration?
     private var deviceListeners: [Registration] = []
     private var device: AudioObjectID = kAudioObjectUnknown
     private var channels: [UInt32] = []
+    private var outputRoute: SystemAudioOutput?
 
     func start() {
-        guard defaultOutputListener == nil else { return }
+        guard !listening else { return }
+        listening = true
         defaultOutputListener = observe(system, address(kAudioHardwarePropertyDefaultOutputDevice)) { [weak self] in
             self?.readDefaultOutput()
-            self?.onChange?()
+            self?.notifyChange()
         }
         readDefaultOutput()
     }
 
     func stop() {
+        listening = false
         defaultOutputListener?.remove()
         defaultOutputListener = nil
         deviceListeners.forEach { $0.remove() }
         deviceListeners.removeAll()
         device = kAudioObjectUnknown
         channels.removeAll()
+        outputRoute = nil
     }
 
     deinit {
@@ -47,10 +53,7 @@ final class SystemAudioMonitor {
     }
 
     func read() -> SystemAudioState? {
-        guard device != kAudioObjectUnknown else { return nil }
-        var name: Unmanaged<CFString>?
-        guard read(&name, from: device, address(kAudioObjectPropertyName)),
-              let outputName = name?.takeRetainedValue() as String? else { return nil }
+        guard let outputRoute else { return nil }
 
         let volumeAddresses = availableVolumeAddresses()
         var values = [Float32]()
@@ -75,7 +78,7 @@ final class SystemAudioMonitor {
             muted = muteValues.isEmpty ? nil : muteValues.allSatisfy { $0 }
         }
         return SystemAudioState(
-            outputName: outputName,
+            output: outputRoute,
             volume: volume.map { min(1, max(0, $0)) },
             muted: muted,
             canSetVolume: !writableVolumeAddresses().isEmpty
@@ -145,21 +148,38 @@ final class SystemAudioMonitor {
         return write(&value, to: device, output(kAudioDevicePropertyMute))
     }
 
-    private func readDefaultOutput() {
+    private func readDefaultOutput(refreshListeners: Bool = false) {
+        guard listening else { return }
         var next: AudioObjectID = kAudioObjectUnknown
         _ = read(&next, from: system, address(kAudioHardwarePropertyDefaultOutputDevice))
-        guard next != device else { return }
+        guard refreshListeners || next != device || outputRoute == nil else { return }
 
         deviceListeners.forEach { $0.remove() }
         deviceListeners.removeAll()
         device = next
         channels.removeAll()
+        outputRoute = nil
         guard device != kAudioObjectUnknown else { return }
 
         let configuration = output(kAudioDevicePropertyStreamConfiguration)
         channels = outputChannels()
-        let relevant = [
+        outputRoute = readOutputRoute()
+        let routeProperties = [
             address(kAudioObjectPropertyName),
+            address(kAudioDevicePropertyTransportType),
+            output(kAudioDevicePropertyDataSource),
+            output(kAudioDevicePropertyJackIsConnected)
+        ]
+        for property in routeProperties {
+            if let registration = observe(device, property, { [weak self] in
+                guard let self, device == next else { return }
+                outputRoute = readOutputRoute()
+                notifyChange()
+            }) {
+                deviceListeners.append(registration)
+            }
+        }
+        let relevant = [
             output(kAudioHardwareServiceDeviceProperty_VirtualMainVolume),
             output(kAudioDevicePropertyVolumeScalar),
             output(kAudioDevicePropertyMute)
@@ -177,12 +197,77 @@ final class SystemAudioMonitor {
     }
 
     private func rebuildDeviceListeners() {
-        device = kAudioObjectUnknown
-        readDefaultOutput()
+        readDefaultOutput(refreshListeners: true)
         notifyChange()
     }
 
-    private func notifyChange() { onChange?() }
+    private func readOutputRoute() -> SystemAudioOutput? {
+        guard let name = readString(address(kAudioObjectPropertyName)) else { return nil }
+        let uid = readString(address(kAudioDevicePropertyDeviceUID)) ?? "\(device)"
+        var transport: UInt32 = kAudioDeviceTransportTypeUnknown
+        _ = read(&transport, from: device, address(kAudioDevicePropertyTransportType))
+        var selectedSource: UInt32 = 0
+        let source = read(&selectedSource, from: device, output(kAudioDevicePropertyDataSource)) ? selectedSource : nil
+        let headphones = source == UInt32(kIOAudioSelectorControlSelectionValueHeadphones) ||
+            outputTerminalTypes().contains(where: {
+                $0 == kAudioStreamTerminalTypeHeadphones || $0 == UInt32(OUTPUT_HEADPHONES)
+            })
+
+        let kind: SystemAudioOutput.Kind
+        switch transport {
+        case kAudioDeviceTransportTypeBuiltIn:
+            kind = headphones ? .headphoneJack : .builtIn
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE: kind = .bluetooth
+        case kAudioDeviceTransportTypeAirPlay: kind = .airPlay
+        case kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypeDisplayPort: kind = .display
+        case kAudioDeviceTransportTypeUSB: kind = .usb
+        default: kind = .other
+        }
+        let currentName = kind == .headphoneJack ? source.flatMap(dataSourceName) ?? "Headphones" : name
+        return SystemAudioOutput(deviceUID: uid, dataSource: source, name: currentName, kind: kind,
+                                 isHeadphones: headphones)
+    }
+
+    private func outputTerminalTypes() -> [UInt32] {
+        var property = output(kAudioDevicePropertyStreams)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(device, &property, 0, nil, &size) == noErr,
+              size > 0, size % UInt32(MemoryLayout<AudioStreamID>.stride) == 0 else { return [] }
+        var streams = [AudioStreamID](repeating: kAudioObjectUnknown,
+                                     count: Int(size) / MemoryLayout<AudioStreamID>.stride)
+        guard AudioObjectGetPropertyData(device, &property, 0, nil, &size, &streams) == noErr else { return [] }
+        return streams.compactMap { stream in
+            var terminalType: UInt32 = kAudioStreamTerminalTypeUnknown
+            return read(&terminalType, from: stream, address(kAudioStreamPropertyTerminalType)) ? terminalType : nil
+        }
+    }
+
+    private func readString(_ property: AudioObjectPropertyAddress) -> String? {
+        var value: Unmanaged<CFString>?
+        guard read(&value, from: device, property) else { return nil }
+        return value?.takeRetainedValue() as String?
+    }
+
+    private func dataSourceName(_ id: UInt32) -> String? {
+        var id = id
+        var value: Unmanaged<CFString>?
+        let success = withUnsafeMutablePointer(to: &id) { input in
+            withUnsafeMutablePointer(to: &value) { outputName in
+                var translation = AudioValueTranslation(
+                    mInputData: input,
+                    mInputDataSize: UInt32(MemoryLayout<UInt32>.size),
+                    mOutputData: outputName,
+                    mOutputDataSize: UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+                )
+                return read(&translation, from: device, output(kAudioDevicePropertyDataSourceNameForIDCFString))
+            }
+        }
+        return success ? value?.takeRetainedValue() as String? : nil
+    }
+
+    private func notifyChange() {
+        if listening { onChange?() }
+    }
 
     private func outputChannels() -> [UInt32] {
         var property = output(kAudioDevicePropertyStreamConfiguration)

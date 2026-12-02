@@ -40,6 +40,7 @@ final class HandsFreeAudio: NSObject, ObservableObject, IOBluetoothHandsFreeDevi
             case .initialization: return "macOS could not initialize hands-free audio for this phone."
             case .connection: return "macOS could not connect to the phone’s hands-free gateway."
             case .noActiveCall: return "The phone’s Bluetooth gateway reports no active call."
+            case .audioConnection(let status) where status == kIOReturnUnsupported: return "Bluetooth voice did not open. Audio is on the phone."
             case .audioConnection: return "macOS could not change the Bluetooth call audio connection."
             case .timedOut: return "The Bluetooth call audio request timed out."
             case .disconnected: return "The Bluetooth call audio connection ended."
@@ -51,6 +52,8 @@ final class HandsFreeAudio: NSObject, ObservableObject, IOBluetoothHandsFreeDevi
     @Published private(set) var selectedGatewayID: String?
     @Published private(set) var state: State = .disabled
 
+    private var requestedGatewayAudio = false
+    private var wantsMacAudio = false
     private var enabled = false
     private var session: IOBluetoothHandsFreeDevice?
     private var deadline: Timer?
@@ -76,8 +79,9 @@ final class HandsFreeAudio: NSObject, ObservableObject, IOBluetoothHandsFreeDevi
             fail(.bluetoothUnavailable)
             return
         }
+        var seen = Set<String>()
         gateways = pairedGateways().compactMap { device in
-            guard let id = device.addressString else { return nil }
+            guard let id = device.addressString, seen.insert(id).inserted else { return nil }
             return Gateway(id: id, name: device.nameOrAddress ?? "Bluetooth phone")
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
 
@@ -85,7 +89,11 @@ final class HandsFreeAudio: NSObject, ObservableObject, IOBluetoothHandsFreeDevi
             releaseSession()
             self.selectedGatewayID = nil
         }
-        if session == nil { state = baselineState }
+        if selectedGatewayID == nil {
+            let saved = UserDefaults.standard.string(forKey: "callAudioGateway")
+            selectedGatewayID = gateways.first { $0.id == saved }?.id ?? (gateways.count == 1 ? gateways.first?.id : nil)
+        }
+        prepareIncomingSession()
     }
 
     func selectGateway(_ id: String?) {
@@ -96,11 +104,22 @@ final class HandsFreeAudio: NSObject, ObservableObject, IOBluetoothHandsFreeDevi
         }
         releaseSession()
         selectedGatewayID = id
+        UserDefaults.standard.set(id, forKey: "callAudioGateway")
+        prepareIncomingSession()
+    }
+
+    private func prepareIncomingSession() {
+        guard session == nil else { return }
         state = baselineState
+        guard let selectedGatewayID,
+              let device = pairedGateways().first(where: { $0.addressString == selectedGatewayID }) else { return }
+        // Creating the hands-free device registers Apple's listener for incoming connections.
+        session = IOBluetoothHandsFreeDevice(device: device, delegate: self)
     }
 
     func routeToMac() {
         guard enabled else { return }
+        wantsMacAudio = true
         switch state {
         case .connecting, .routingToMac, .scoConnected, .returningToPhone: return
         default: break
@@ -111,19 +130,14 @@ final class HandsFreeAudio: NSObject, ObservableObject, IOBluetoothHandsFreeDevi
         }
 
         refreshGateways()
-        guard let selectedGatewayID else {
+        guard selectedGatewayID != nil else {
             if !gateways.isEmpty { fail(.selectGateway) }
             return
         }
-        guard let device = pairedGateways().first(where: { $0.addressString == selectedGatewayID }) else {
-            fail(.selectGateway)
-            return
-        }
-        guard let session = IOBluetoothHandsFreeDevice(device: device, delegate: self) else {
+        guard let session else {
             fail(.initialization)
             return
         }
-        self.session = session
         state = .connecting
         startDeadline(for: session)
         session.connect()
@@ -131,10 +145,8 @@ final class HandsFreeAudio: NSObject, ObservableObject, IOBluetoothHandsFreeDevi
 
     func routeToPhone() {
         guard enabled, let session else { return }
-        if state == .connecting || state == .routingToMac {
-            disconnect()
-            return
-        }
+        wantsMacAudio = false
+        if state == .connecting || state == .routingToMac { return }
         guard state == .scoConnected, session.isSCOConnected() else { return }
         state = .returningToPhone
         startDeadline(for: session)
@@ -143,7 +155,8 @@ final class HandsFreeAudio: NSObject, ObservableObject, IOBluetoothHandsFreeDevi
 
     func disconnect() {
         releaseSession()
-        state = enabled ? baselineState : .disabled
+        wantsMacAudio = false
+        if enabled { prepareIncomingSession() } else { state = .disabled }
     }
 
     nonisolated func handsFree(_ device: IOBluetoothHandsFree!, connected status: NSNumber!) {
@@ -151,9 +164,10 @@ final class HandsFreeAudio: NSObject, ObservableObject, IOBluetoothHandsFreeDevi
         let id = ObjectIdentifier(device)
         let result = status?.int32Value ?? kIOReturnError
         Task { @MainActor [weak self] in
-            guard let self, let session = activeSession(id), state == .connecting else { return }
+            guard let self, let session = activeSession(id), (state == .connecting || state == .ready) else { return }
             if result == kIOReturnSuccess {
-                beginMacRoute(session)
+                if wantsMacAudio { beginMacRoute(session) }
+                else { cancelDeadline(); state = .gatewayConnected }
             } else {
                 fail(.connection(result))
             }
@@ -174,12 +188,22 @@ final class HandsFreeAudio: NSObject, ObservableObject, IOBluetoothHandsFreeDevi
         let id = ObjectIdentifier(device)
         let result = status?.int32Value ?? kIOReturnError
         Task { @MainActor [weak self] in
-            guard let self, activeSession(id) != nil, state == .routingToMac else { return }
-            cancelDeadline()
-            if result == kIOReturnSuccess {
+            guard let self, let session = activeSession(id) else { return }
+            if result == kIOReturnSuccess, session.isSCOConnected() {
+                cancelDeadline()
+                let cancelled = state == .routingToMac && !wantsMacAudio
                 state = .scoConnected
-            } else {
-                fail(.audioConnection(result))
+                wantsMacAudio = !cancelled
+                if cancelled { routeToPhone() }
+            } else if state == .routingToMac && result != kIOReturnSuccess {
+                cancelDeadline()
+                if result == kIOReturnUnsupported && wantsMacAudio && !requestedGatewayAudio {
+                    requestedGatewayAudio = true
+                    startDeadline(for: session)
+                    session.send(atCommand: "AT+BCC")
+                } else {
+                    fail(.audioConnection(result))
+                }
             }
         }
     }
@@ -189,12 +213,14 @@ final class HandsFreeAudio: NSObject, ObservableObject, IOBluetoothHandsFreeDevi
         let id = ObjectIdentifier(device)
         let result = status?.int32Value ?? kIOReturnError
         Task { @MainActor [weak self] in
-            guard let self, activeSession(id) != nil else { return }
+            guard let self, let session = activeSession(id) else { return }
             switch state {
             case .returningToPhone, .scoConnected:
                 cancelDeadline()
                 if result == kIOReturnSuccess {
+                    let reversePendingSwitch = state == .returningToPhone && wantsMacAudio
                     state = .gatewayConnected
+                    if reversePendingSwitch { beginMacRoute(session) }
                 } else {
                     fail(.audioConnection(result))
                 }
@@ -205,12 +231,17 @@ final class HandsFreeAudio: NSObject, ObservableObject, IOBluetoothHandsFreeDevi
     }
 
     nonisolated func handsFree(_ device: IOBluetoothHandsFreeDevice!, isCallActive value: NSNumber!) {
-        guard let value, !value.boolValue else { return }
+        guard let value else { return }
+        let active = value.boolValue
         guard let device else { return }
         let id = ObjectIdentifier(device)
         Task { @MainActor [weak self] in
-            guard let self, activeSession(id) != nil, state != .connecting else { return }
-            disconnect()
+            guard let self, let session = activeSession(id) else { return }
+            if active {
+                if wantsMacAudio && state == .gatewayConnected { beginMacRoute(session) }
+            } else if state == .scoConnected {
+                routeToPhone()
+            }
         }
     }
 
@@ -232,7 +263,8 @@ final class HandsFreeAudio: NSObject, ObservableObject, IOBluetoothHandsFreeDevi
     private func beginMacRoute(_ session: IOBluetoothHandsFreeDevice) {
         // The system transfer API can affect future calls, so require an active HFP call.
         guard session.indicator(IOBluetoothHandsFreeIndicatorCall) > 0 else {
-            fail(.noActiveCall)
+            state = .gatewayConnected
+            startDeadline(for: session)
             return
         }
         if session.isSCOConnected() {
@@ -242,6 +274,7 @@ final class HandsFreeAudio: NSObject, ObservableObject, IOBluetoothHandsFreeDevi
         }
         state = .routingToMac
         startDeadline(for: session)
+        requestedGatewayAudio = false
         session.transferAudioToComputer()
     }
 
@@ -257,12 +290,19 @@ final class HandsFreeAudio: NSObject, ObservableObject, IOBluetoothHandsFreeDevi
 
     private func handleDeadline(for id: ObjectIdentifier) {
         guard let session = activeSession(id) else { return }
-        if state == .routingToMac, session.isSCOConnected() {
+        if state == .gatewayConnected && wantsMacAudio {
+            if session.indicator(IOBluetoothHandsFreeIndicatorCall) > 0 { beginMacRoute(session) }
+            else { fail(.noActiveCall) }
+        } else if state == .routingToMac, session.isSCOConnected() {
             cancelDeadline()
             state = .scoConnected
         } else if state == .returningToPhone, !session.isSCOConnected() {
             cancelDeadline()
             state = .gatewayConnected
+        } else if state == .routingToMac && requestedGatewayAudio {
+            cancelDeadline()
+            wantsMacAudio = false
+            state = .failed(.audioConnection(kIOReturnUnsupported))
         } else {
             fail(.timedOut)
         }

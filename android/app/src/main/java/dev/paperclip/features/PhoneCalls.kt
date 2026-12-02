@@ -63,6 +63,18 @@ internal class PhoneCalls(private val context: Context, private val send: (JSONO
         current = null
     }
 
+    fun owns(id: String): Boolean = current?.id == id
+
+    private fun hasManagedCall(): Boolean =
+        try { telecom?.isInManagedCall == true } catch (_: SecurityException) { false }
+
+    fun replay(preferredID: String? = null): Boolean {
+        val call = current ?: return false
+        if (!hasManagedCall() || (preferredID != null && call.id != preferredID)) return false
+        publish(call)
+        return true
+    }
+
     fun command(input: JSONObject): Boolean {
         val call = current?.takeIf { it.id == input.optString("id") } ?: return false
         val action = input.optString("action")
@@ -93,6 +105,13 @@ internal class PhoneCalls(private val context: Context, private val send: (JSONO
     private fun stateChanged(state: Int) {
         if (!isObserving) return
         val previous = current
+        // Some phones report app-owned Telecom calls to the telephony observer as well.
+        // Only a managed call can be controlled by this handler.
+        if (state != TelephonyManager.CALL_STATE_IDLE && !hasManagedCall()) {
+            current = null
+            previous?.let(::ended)
+            return
+        }
         when (state) {
             TelephonyManager.CALL_STATE_IDLE -> {
                 previous?.let(::ended)
@@ -101,8 +120,10 @@ internal class PhoneCalls(private val context: Context, private val send: (JSONO
             TelephonyManager.CALL_STATE_RINGING -> {
                 if (previous?.state == state) return
                 previous?.let(::ended)
-                current = ObservedCall(UUID.randomUUID().toString(), state, System.currentTimeMillis()).also(::publish)
+                val incoming = ObservedCall(UUID.randomUUID().toString(), state, System.currentTimeMillis())
+                current = incoming
                 findDialerNotification()?.let(::onDialerNotification)
+                if (current === incoming) publish(incoming)
             }
             TelephonyManager.CALL_STATE_OFFHOOK -> {
                 if (previous?.state == state) return
@@ -119,21 +140,30 @@ internal class PhoneCalls(private val context: Context, private val send: (JSONO
     }
 
     private fun isDialerCall(item: StatusBarNotification): Boolean =
-        item.packageName == telecom?.defaultDialerPackage &&
+        (item.packageName == telecom?.defaultDialerPackage || item.packageName == "com.samsung.android.incallui") &&
             item.notification.category == Notification.CATEGORY_CALL &&
             item.notification.visibility != Notification.VISIBILITY_SECRET
 
     private fun onDialerNotification(item: StatusBarNotification) {
+        if (!isDialerCall(item) || !hasManagedCall()) return
+        if (current == null) {
+            val phone = context.getSystemService(TelephonyManager::class.java) ?: return
+            val state = try {
+                if (Build.VERSION.SDK_INT >= 31) phone.callStateForSubscription else phone.callState
+            } catch (_: SecurityException) { return }
+            if (state != TelephonyManager.CALL_STATE_RINGING && state != TelephonyManager.CALL_STATE_OFFHOOK) return
+            current = ObservedCall(UUID.randomUUID().toString(), state, System.currentTimeMillis())
+        }
         val call = current ?: return
-        if (!isDialerCall(item) || item.postTime < call.seenAt - 4000) return
+        if (item.postTime < call.seenAt - 4000) return
         val details = item.notification.extras
         val person = if (Build.VERSION.SDK_INT >= 33) details.getParcelable(Notification.EXTRA_CALL_PERSON, Person::class.java)
             else details.getParcelable<Person>("android.callPerson")
-        val name = (person?.name ?: details.getCharSequence(Notification.EXTRA_TITLE))?.toString()?.take(200)
+        val name = (person?.name?.takeIf { it.isNotBlank() } ?: details.getCharSequence(Notification.EXTRA_TITLE))?.toString()?.take(200)
         val uri = person?.uri?.let(Uri::parse)
         val number = uri?.takeIf { it.scheme == "tel" }?.schemeSpecificPart?.take(80)
         if (name == null && number == null) return
-        val identified = call.copy(name = name ?: call.name, number = number ?: call.number)
+        val identified = call.copy(photo = callerPhoto(context, person, item.notification) ?: call.photo, name = name ?: call.name, number = number ?: call.number)
         if (identified == call) return
         current = identified
         publish(identified)
@@ -146,7 +176,7 @@ internal class PhoneCalls(private val context: Context, private val send: (JSONO
     private fun publish(call: ObservedCall) {
         val state = if (call.state == TelephonyManager.CALL_STATE_RINGING) "ringing" else "active"
         send(message("callState").put("id", call.id).put("state", state)
-            .put("name", call.name).put("number", call.number).put("startedAt", call.startedAt)
+            .put("photo", call.photo).put("name", call.name).put("number", call.number).put("startedAt", call.startedAt)
             .put("actions", JSONArray(actions(call))))
     }
 
@@ -167,6 +197,7 @@ internal class PhoneCalls(private val context: Context, private val send: (JSONO
         val seenAt: Long,
         val name: String? = null,
         val number: String? = null,
+        val photo: String? = null,
         val startedAt: Long? = null,
     )
 }

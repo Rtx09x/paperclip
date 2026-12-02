@@ -1,13 +1,7 @@
 import AppKit
-import ApplicationServices
+@preconcurrency import CoreGraphics
 import IOKit.hidsystem
-
-enum SystemHUDKeyAccess: Equatable {
-    case disabled
-    case permissionRequired
-    case active
-    case unavailable
-}
+import OSLog
 
 @MainActor
 final class SystemHUDKeys {
@@ -57,54 +51,82 @@ final class SystemHUDKeys {
         return min(1, max(0, next / subdivisions))
     }
 
-    var onAccessChange: ((SystemHUDKeyAccess) -> Void)?
+    var onAccessChange: ((SystemKeyAccess) -> Void)?
     var onPress: ((Key, Bool) -> Bool)?
 
-    private var tap: CFMachPort?
-    private var source: CFRunLoopSource?
+    private final class EventTap {
+        let port: CFMachPort
+        let source: CFRunLoopSource
+
+        init(port: CFMachPort, source: CFRunLoopSource) {
+            self.port = port
+            self.source = source
+        }
+
+        var isActive: Bool { CFMachPortIsValid(port) && CGEvent.tapIsEnabled(tap: port) }
+
+        deinit {
+            CFRunLoopSourceInvalidate(source)
+            CFMachPortInvalidate(port)
+        }
+    }
+
+    private let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "dev.paperclip.companion", category: "HardwareKeys")
+    private var tap: EventTap?
     private var enabled = false
-    private var stoppedBySystem = false
+    private var recoveryTimer: Timer?
     private var handledDowns = Set<Key>()
-    private var access: SystemHUDKeyAccess = .disabled {
-        didSet { if oldValue != access { onAccessChange?(access) } }
+    private var access: SystemKeyAccess = .disabled {
+        didSet {
+            guard oldValue != access else { return }
+            logger.notice("Hardware key access: \(String(describing: self.access), privacy: .public)")
+            onAccessChange?(access)
+        }
     }
 
     func setEnabled(_ value: Bool) {
         guard enabled != value else { return }
         enabled = value
-        stoppedBySystem = false
         refreshAccess()
     }
 
     func requestAccess() {
         guard enabled else { return }
-        stoppedBySystem = false
-        if !AXIsProcessTrusted() {
-            let option = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-            _ = AXIsProcessTrustedWithOptions([option: true] as CFDictionary)
-        } else if tap == nil, !CGPreflightListenEventAccess() {
-            _ = CGRequestListenEventAccess()
-        }
         refreshAccess()
+        if access == .permissionRequired { SystemKeyPermissions.requestAccessibility() }
     }
 
     func refreshAccess() {
+        recoveryTimer?.invalidate()
+        recoveryTimer = nil
+        checkAccess(retryOnFailure: true)
+    }
+
+    private func checkAccess(retryOnFailure: Bool) {
         guard enabled else {
             removeTap()
             access = .disabled
             return
         }
-        guard AXIsProcessTrusted() else {
+        guard SystemKeyPermissions.accessibilityGranted else {
             removeTap()
             access = .permissionRequired
             return
         }
-        guard !stoppedBySystem else { return }
-        if let tap, CGEvent.tapIsEnabled(tap: tap) {
+        if tap?.isActive == true {
             access = .active
             return
         }
         removeTap()
+        if installTap() {
+            access = .active
+        } else {
+            access = .unavailable
+            if retryOnFailure { scheduleRecovery() }
+        }
+    }
+
+    private func installTap() -> Bool {
         let mask = CGEventMask(1) << NSEvent.EventType.systemDefined.rawValue
         guard let tap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
@@ -117,27 +139,35 @@ final class SystemHUDKeys {
                 return MainActor.assumeIsolated { router.handle(type, event: event) }
             },
             userInfo: Unmanaged.passUnretained(self).toOpaque()
-        ), let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
-            access = CGPreflightListenEventAccess() ? .unavailable : .permissionRequired
-            return
+        ) else { return false }
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0),
+              CGEvent.tapIsEnabled(tap: tap) else {
+            CFMachPortInvalidate(tap)
+            return false
         }
-        self.tap = tap
-        self.source = source
+        self.tap = EventTap(port: tap, source: source)
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        access = .active
+        return true
+    }
+
+    private func scheduleRecovery() {
+        guard enabled, recoveryTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.5, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.recoveryTimer = nil
+                self.checkAccess(retryOnFailure: false)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        recoveryTimer = timer
     }
 
     private func handle(_ type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
-        if type == .tapDisabledByTimeout {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             handledDowns.removeAll()
-            if let tap, AXIsProcessTrusted() { CGEvent.tapEnable(tap: tap, enable: true) }
-            else { refreshAccess() }
-            return Unmanaged.passUnretained(event)
-        }
-        if type == .tapDisabledByUserInput {
-            stoppedBySystem = true
-            removeTap()
             access = .unavailable
+            scheduleRecovery()
             return Unmanaged.passUnretained(event)
         }
         guard type.rawValue == NSEvent.EventType.systemDefined.rawValue,
@@ -159,15 +189,7 @@ final class SystemHUDKeys {
     }
 
     private func removeTap() {
-        if let source { CFRunLoopSourceInvalidate(source) }
-        self.source = nil
-        if let tap { CFMachPortInvalidate(tap) }
-        self.tap = nil
+        tap = nil
         handledDowns.removeAll()
-    }
-
-    deinit {
-        if let source { CFRunLoopSourceInvalidate(source) }
-        if let tap { CFMachPortInvalidate(tap) }
     }
 }

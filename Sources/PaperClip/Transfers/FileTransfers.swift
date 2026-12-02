@@ -1,5 +1,4 @@
 import Combine
-import CryptoKit
 import Foundation
 
 @MainActor
@@ -8,6 +7,9 @@ final class FileTransfers: ObservableObject {
 
     @Published private(set) var items: [TransferItem]
     @Published private(set) var lastError: String?
+    var onPhotoOffer: ((String, UUID) -> Void)?
+    var onIncomingFinished: ((TransferItem) -> Void)?
+    var onCompleted: ((TransferItem) -> Void)?
     @Published var destination: URL {
         didSet {
             defaults.set(destination.path, forKey: "transferDestination")
@@ -26,17 +28,30 @@ final class FileTransfers: ObservableObject {
 
     private let channel: TransferChannel
     private let defaults: UserDefaults
-    private let storage: URL
+    private let history: TransferHistory
+    private var previousOutboxFingerprints: Set<String>
+    private var paired = false
     private var connected = false
     private var peerGeneration = 0
+    private var binaryOffers: Set<String> = []
     private var writers: [String: FileHandle] = [:]
     private var writingChunk = false
     private var deferredReceptions: [String] = []
-    private var outgoing: [String: OutgoingStream] = [:]
-    private var pendingStreams: [String] = []
-    private var bulkFramePending = false
-    private var bulkRead: Task<Void, Never>?
-    private var accepting: [String: Task<Void, Never>] = [:]
+    private lazy var sender = TransferSender(
+        channel: channel,
+        item: { [weak self] id in
+            guard let self, let index = self.index(for: id) else { return nil }
+            return self.items[index]
+        },
+        recordProgress: { [weak self] id, bytes in
+            guard let self, let index = self.index(for: id) else { return }
+            self.items[index].bytesTransferred = bytes
+        },
+        fail: { [weak self] id, message in
+            guard let self, let index = self.index(for: id) else { return }
+            self.fail(index, message)
+        }
+    )
     private var verifying: [String: Task<Void, Never>] = [:]
     private let outbox = SendFolderMonitor()
 
@@ -47,23 +62,29 @@ final class FileTransfers: ObservableObject {
     ) {
         channel = TransferChannel(send: send)
         self.defaults = defaults
-        self.storage = storage ?? URL.applicationSupportDirectory.appendingPathComponent("PaperClip/Transfers")
+        let history = TransferHistory(
+            directory: storage ?? URL.applicationSupportDirectory.appendingPathComponent("PaperClip/Transfers")
+        )
+        self.history = history
+        previousOutboxFingerprints = Set(defaults.stringArray(forKey: "transferPreviousOutboxFingerprints") ?? [])
         destination = defaults.string(forKey: "transferDestination").map {
             URL(fileURLWithPath: $0, isDirectory: true)
         } ?? URL.downloadsDirectory.appendingPathComponent("PaperClip", isDirectory: true)
         autoAccept = defaults.object(forKey: "transferAutoAccept") == nil || defaults.bool(forKey: "transferAutoAccept")
         watchSendFolder = defaults.bool(forKey: "transferWatchSendFolder")
-        let history = self.storage.appendingPathComponent("history.json")
         do {
-            items = try JSONDecoder().decode([TransferItem].self, from: Data(contentsOf: history))
-        } catch let error as NSError where error.domain == NSCocoaErrorDomain
-            && error.code == NSFileReadNoSuchFileError {
-            items = []
+            items = try history.load()
         } catch {
             items = []
             lastError = "Couldn’t load transfer history: \(error.localizedDescription)"
         }
-        restore()
+        if items.contains(where: \.retired) { discardRetiredHistory() }
+        if history.recover(&items) { save() }
+    }
+
+    func setPaired(_ value: Bool) {
+        guard paired != value else { return }
+        paired = value
         configureOutbox()
     }
 
@@ -79,10 +100,8 @@ final class FileTransfers: ObservableObject {
             }
         } else {
             channel.reset()
-            pendingStreams.removeAll()
-            bulkRead?.cancel()
-            bulkRead = nil
-            bulkFramePending = false
+            binaryOffers.removeAll()
+            sender.reset()
             for index in items.indices where !items[index].status.isFinished {
                 let item = items[index]
                 stopIO(item.id)
@@ -101,14 +120,32 @@ final class FileTransfers: ObservableObject {
         setConnected(false)
         peerGeneration += 1
         for index in items.indices {
-            items[index].pendingCancellation = false
+            let item = items[index]
+            stopIO(item.id)
             items[index].retired = true
-            if !items[index].status.isFinished { finish(index, status: .canceled) }
         }
+        lastError = nil
+        // Journal retirement before removing any staged files or clearing the history.
+        save()
+        discardRetiredHistory()
+    }
+
+    private func discardRetiredHistory() {
+        // Existing files in Send belonged to the old pairing. Keep only their fingerprints.
+        let retired = items.filter(\.retired)
+        previousOutboxFingerprints.formUnion(retired.compactMap(\.outboxFingerprint))
+        for item in retired {
+            if let partial = item.partialURL { try? FileManager.default.removeItem(at: partial) }
+            if item.managedSource, let source = item.fileURL { try? FileManager.default.removeItem(at: source) }
+        }
+        defaults.set(Array(previousOutboxFingerprints), forKey: "transferPreviousOutboxFingerprints")
+        items.removeAll(where: \.retired)
         save()
     }
 
     func offer(_ urls: [URL]) {
+        guard paired else { return }
+        lastError = nil
         for url in urls {
             do {
                 let resources = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
@@ -126,7 +163,7 @@ final class FileTransfers: ObservableObject {
     func accept(_ id: String) {
         guard let index = index(for: id), items[index].direction == .incoming,
               items[index].status == .awaitingAcceptance else { return }
-        if connected {
+        if connected && items[index].remotelyPaused != true {
             beginReception(index)
         } else {
             items[index].approved = true
@@ -153,8 +190,9 @@ final class FileTransfers: ObservableObject {
     }
 
     func resume(_ id: String) {
-        guard let index = index(for: id), items[index].status == .paused else { return }
+        guard let index = index(for: id), items[index].canResume else { return }
         items[index].locallyPaused = false
+        items[index].remotelyPaused = nil
         if items[index].direction == .outgoing {
             items[index].status = .queued
             save()
@@ -196,7 +234,9 @@ final class FileTransfers: ObservableObject {
                 fail(index, "The device sent an invalid resume offset.")
                 return
             }
-            beginSending(index, offset: offset)
+            if sender.contains(id), offset <= items[index].bytesTransferred { return }
+            items[index].remotelyPaused = nil
+            beginSending(index, offset: offset, binaryChunks: message["binaryChunks"] as? Bool == true)
         case "fileReject":
             guard items[index].direction == .outgoing, !items[index].status.isFinished else { return }
             finish(index, status: .rejected)
@@ -208,9 +248,10 @@ final class FileTransfers: ObservableObject {
             guard items[index].direction == .outgoing, !items[index].status.isFinished else { return }
             finish(index, status: .completed)
         case "filePause":
-            guard !items[index].status.isFinished, items[index].status != .awaitingAcceptance else { return }
+            guard !items[index].status.isFinished else { return }
             stopIO(id)
-            items[index].status = .paused
+            items[index].remotelyPaused = true
+            if items[index].status != .awaitingAcceptance { items[index].status = .paused }
             save()
         case "fileCancel":
             guard !items[index].status.isFinished else { return }
@@ -232,6 +273,9 @@ final class FileTransfers: ObservableObject {
                 emit("fileReject", id: id)
                 return
             }
+            if !item.status.isFinished, writers[id] == nil {
+                rememberChunkEncoding(id, offer: message)
+            }
             switch item.status {
             case .completed: emit("fileComplete", id: id)
             case .rejected, .failed: emit("fileReject", id: id)
@@ -239,23 +283,36 @@ final class FileTransfers: ObservableObject {
             default:
                 if item.locallyPaused {
                     emit("filePause", id: id)
-                } else if item.approved {
-                    beginReception(index)
-                } else if autoAccept {
-                    accept(id)
+                } else {
+                    if item.remotelyPaused == true {
+                        items[index].remotelyPaused = nil
+                        save()
+                    }
+                    if item.approved { beginReception(index) }
+                    else if autoAccept { accept(id) }
                 }
             }
             return
         }
 
         items.insert(.init(id: id, name: name, size: size, direction: .incoming, status: .awaitingAcceptance), at: 0)
+        rememberChunkEncoding(id, offer: message)
+        if let request = message["photoRequestId"] as? String, request.utf8.count == 36,
+           let requestID = UUID(uuidString: request) {
+            onPhotoOffer?(id, requestID)
+        }
         save()
         if autoAccept { accept(id) }
     }
 
+    private func rememberChunkEncoding(_ id: String, offer: [String: Any]) {
+        if offer["binaryChunks"] as? Bool == true { binaryOffers.insert(id) }
+        else { binaryOffers.remove(id) }
+    }
+
     private func beginReception(_ index: Int) {
         let item = items[index]
-        if verifying[item.id] != nil { return }
+        guard writers[item.id] == nil, verifying[item.id] == nil else { return }
         if writingChunk {
             // A pause or session change can retire a writer before its last write returns.
             // Wait before reading the partial's size or accepting bytes on a new session.
@@ -280,7 +337,9 @@ final class FileTransfers: ObservableObject {
             items[index].approved = true
             items[index].status = .transferring
             try persist()
-            emit("fileAccept", id: item.id, fields: ["offset": offset])
+            var acceptance: [String: Any] = ["offset": offset]
+            if binaryOffers.contains(item.id) { acceptance["binaryChunks"] = true }
+            emit("fileAccept", id: item.id, fields: acceptance)
         } catch {
             fail(index, error.localizedDescription)
         }
@@ -290,11 +349,18 @@ final class FileTransfers: ObservableObject {
         let item = items[index]
         guard !writingChunk, item.direction == .incoming, item.status == .transferring,
               let writer = writers[item.id] else { return false }
+        let data: Data?
+        if let raw = message["data"] as? Data, binaryOffers.contains(item.id), raw.count <= LinkWire.binaryChunkSize {
+            data = raw
+        } else if let encoded = message["data"] as? String,
+                  encoded.utf8.count <= ((TransferDisk.maxChunk + 2) / 3) * 4,
+                  let legacy = Data(base64Encoded: encoded), legacy.count <= TransferDisk.maxChunk {
+            data = legacy
+        } else {
+            data = nil
+        }
         guard let offset = TransferDisk.integer(message["offset"]),
-              let encoded = message["data"] as? String,
-              encoded.utf8.count <= ((TransferDisk.maxChunk + 2) / 3) * 4,
-              let data = Data(base64Encoded: encoded), !data.isEmpty, data.count <= TransferDisk.maxChunk,
-              offset <= item.size, Int64(data.count) <= item.size - offset else {
+              let data, !data.isEmpty, offset <= item.size, Int64(data.count) <= item.size - offset else {
             fail(index, "The device sent an invalid file chunk.")
             return false
         }
@@ -389,9 +455,40 @@ final class FileTransfers: ObservableObject {
         throw CocoaError(.fileWriteFileExists)
     }
 
+    /// The system can remove a Shortcuts input as soon as its action returns.
+    func offerTemporaryFile(
+        from url: URL?, name: String, authorize: () throws -> Void, data: @escaping @Sendable () -> Data
+    ) async throws {
+        guard paired else { throw CocoaError(.userCancelled) }
+        let generation = peerGeneration
+        let directory = history.directory.appendingPathComponent("Outgoing", isDirectory: true)
+        let target = directory.appendingPathComponent(UUID().uuidString)
+        let worker = Task.detached(priority: .utility) {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            if let url {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                _ = try TransferDisk.fileSize(url)
+                try FileManager.default.copyItem(at: url, to: target)
+            } else {
+                try data().write(to: target, options: .atomic)
+            }
+        }
+        do {
+            try await worker.value
+            try Task.checkCancellation()
+            guard paired, generation == peerGeneration else { throw CocoaError(.userCancelled) }
+            try authorize()
+            try enqueue(target, name: TransferDisk.safeName(name), managed: true)
+        } catch {
+            try? FileManager.default.removeItem(at: target)
+            throw error
+        }
+    }
+
     private func archiveAndOffer(_ url: URL) {
         let generation = peerGeneration
-        let target = storage.appendingPathComponent("Outgoing/\(UUID().uuidString).zip")
+        let target = history.directory.appendingPathComponent("Outgoing/\(UUID().uuidString).zip")
         let task = Task.detached(priority: .utility) {
             try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             try TransferDisk.archiveFolder(url, to: target)
@@ -399,13 +496,14 @@ final class FileTransfers: ObservableObject {
         Task {
             do {
                 try await task.value
-                guard generation == peerGeneration else {
+                guard paired, generation == peerGeneration else {
                     try? FileManager.default.removeItem(at: target)
                     return
                 }
                 try enqueue(target, name: url.lastPathComponent + ".zip", managed: true)
             } catch {
                 try? FileManager.default.removeItem(at: target)
+                guard paired, generation == peerGeneration else { return }
                 lastError = "Couldn’t package \(url.lastPathComponent): \(error.localizedDescription)"
             }
         }
@@ -430,113 +528,31 @@ final class FileTransfers: ObservableObject {
     private func sendOffer(_ id: String) {
         guard connected, let index = index(for: id) else { return }
         let item = items[index]
-        items[index].status = .offered
-        emit("fileOffer", id: id, fields: ["name": item.name, "size": item.size])
+        // Reoffer after reconnect in case the receiver resumed while offline.
+        // A fresh fileAccept, rather than the offer itself, releases its pause.
+        if item.remotelyPaused != true { items[index].status = .offered }
+        emit("fileOffer", id: id, fields: ["name": item.name, "size": item.size, "binaryChunks": true])
     }
 
-    private func beginSending(_ index: Int, offset: Int64) {
+    private func beginSending(_ index: Int, offset: Int64, binaryChunks: Bool) {
         let item = items[index]
-        guard let source = item.fileURL else { return }
+        guard let source = item.fileURL else {
+            fail(index, "The source file is unavailable.")
+            return
+        }
         stopIO(item.id)
         items[index].bytesTransferred = offset
         items[index].status = .transferring
-        let worker = Task.detached(priority: .utility) {
-            try TransferDisk.prefixHash(source, byteCount: offset)
-        }
-        accepting[item.id] = Task {
-            let result = await withTaskCancellationHandler {
-                await worker.result
-            } onCancel: { worker.cancel() }
-            guard !Task.isCancelled, let index = self.index(for: item.id) else { return }
-            accepting[item.id] = nil
-            do {
-                guard try TransferDisk.fingerprint(source) == item.sourceFingerprint else {
-                    self.fail(index, "The source file changed before it could be sent.")
-                    return
-                }
-                let stream = try OutgoingStream(url: source, offset: offset, hash: result.get())
-                outgoing[item.id] = stream
-                pendingStreams.append(item.id)
-                pumpNext()
-            } catch {
-                self.fail(index, error.localizedDescription)
-            }
-        }
-    }
-
-    private func pumpNext() {
-        guard connected, !bulkFramePending, !pendingStreams.isEmpty else { return }
-        let id = pendingStreams.removeFirst()
-        guard let stream = outgoing[id], let index = index(for: id) else {
-            pumpNext()
-            return
-        }
-        let item = items[index]
-        do {
-            if stream.offset == item.size {
-                guard let source = item.fileURL, try TransferDisk.fingerprint(source) == item.sourceFingerprint else {
-                    fail(index, "The source file changed during transfer.")
-                    pumpNext()
-                    return
-                }
-                outgoing[id] = nil
-                TransferDisk.closeChunkHandle(stream.reader)
-                emit("fileEnd", id: id, fields: ["sha256": TransferDisk.hex(stream.hash.finalize())])
-                pumpNext()
-                return
-            }
-            let count = Int(min(Int64(TransferDisk.maxChunk), item.size - stream.offset))
-            bulkFramePending = true
-            bulkRead = Task { [weak self] in
-                let result: Result<Data?, any Error>
-                do { result = .success(try await TransferDisk.readChunk(from: stream.reader, count: count)) }
-                catch { result = .failure(error) }
-                guard !Task.isCancelled, let self else { return }
-                self.finishReadingChunk(result, id: id, stream: stream)
-            }
-        } catch {
-            fail(index, error.localizedDescription)
-            pumpNext()
-        }
-    }
-
-    private func finishReadingChunk(_ result: Result<Data?, any Error>, id: String, stream: OutgoingStream) {
-        bulkRead = nil
-        guard outgoing[id] === stream, let index = index(for: id) else {
-            bulkFramePending = false
-            pumpNext()
-            return
-        }
-        switch result {
-        case .success(let data?) where !data.isEmpty:
-            let offset = stream.offset
-            stream.hash.update(data: data)
-            stream.offset += Int64(data.count)
-            emit("fileChunk", id: id, fields: ["offset": offset, "data": data.base64EncodedString()]) { [weak self] _ in
-                guard let self else { return }
-                self.bulkFramePending = false
-                if self.outgoing[id] === stream, let index = self.index(for: id) {
-                    self.items[index].bytesTransferred = stream.offset
-                    self.pendingStreams.append(id)
-                }
-                self.pumpNext()
-            }
-            return
-        case .success:
-            fail(index, "The source file ended unexpectedly.")
-        case .failure(let error):
-            fail(index, error.localizedDescription)
-        }
-        bulkFramePending = false
-        pumpNext()
+        sender.start(item, source: source, offset: offset, binaryChunks: binaryChunks)
     }
 
     private func configureOutbox() {
         outbox.stop()
-        guard watchSendFolder else { return }
+        guard paired, watchSendFolder else { return }
         do {
             try outbox.start(directory: destination.appendingPathComponent("Send", isDirectory: true)) { [weak self] url, fingerprint in
                 guard let self else { return false }
+                if self.previousOutboxFingerprints.contains(fingerprint) { return true }
                 if self.items.contains(where: {
                     $0.outboxFingerprint == fingerprint && $0.fileURL == url
                 }) { return true }
@@ -564,14 +580,13 @@ final class FileTransfers: ObservableObject {
     private func stopIO(_ id: String) {
         deferredReceptions.removeAll { $0 == id }
         closeWriter(id)
-        if let stream = outgoing.removeValue(forKey: id) { TransferDisk.closeChunkHandle(stream.reader) }
-        pendingStreams.removeAll { $0 == id }
-        accepting.removeValue(forKey: id)?.cancel()
+        sender.stop(id)
         verifying.removeValue(forKey: id)?.cancel()
     }
 
     private func finish(_ index: Int, status: TransferItem.Status, error: String? = nil) {
         let item = items[index]
+        binaryOffers.remove(item.id)
         stopIO(item.id)
         if let partial = item.partialURL { try? FileManager.default.removeItem(at: partial) }
         if item.managedSource, let source = item.fileURL {
@@ -584,6 +599,9 @@ final class FileTransfers: ObservableObject {
         items[index].error = error
         if status == .completed { items[index].bytesTransferred = item.size }
         save()
+        let finished = items[index]
+        if item.direction == .incoming { onIncomingFinished?(finished) }
+        if status == .completed { onCompleted?(finished) }
     }
 
     private func fail(_ index: Int, _ message: String) {
@@ -620,49 +638,6 @@ final class FileTransfers: ObservableObject {
     }
 
     private func persist() throws {
-        try FileManager.default.createDirectory(at: storage, withIntermediateDirectories: true)
-        try JSONEncoder().encode(items).write(to: storage.appendingPathComponent("history.json"), options: .atomic)
-    }
-
-    private func restore() {
-        var changed = false
-        for index in items.indices where !items[index].status.isFinished {
-            let item = items[index]
-            if let commit = item.pendingCommit, TransferDisk.matches(commit) {
-                items[index].fileURL = commit.url
-                items[index].bytesTransferred = item.size
-                items[index].status = .completed
-                items[index].partialURL = nil
-                items[index].pendingCommit = nil
-            } else if item.direction == .incoming, let partial = item.partialURL {
-                if let size = try? TransferDisk.fileSize(partial), size <= item.size {
-                    items[index].bytesTransferred = size
-                    items[index].status = .paused
-                    items[index].pendingCommit = nil
-                } else {
-                    items[index].error = "The partial file is unavailable."
-                    items[index].status = .failed
-                    items[index].partialURL = nil
-                    items[index].pendingCommit = nil
-                }
-            } else if item.direction == .outgoing, !item.locallyPaused {
-                items[index].status = .queued
-            }
-            changed = true
-        }
-        if changed { save() }
-    }
-
-    private final class OutgoingStream {
-        let reader: FileHandle
-        var offset: Int64
-        var hash: SHA256
-
-        init(url: URL, offset: Int64, hash: SHA256) throws {
-            reader = try FileHandle(forReadingFrom: url)
-            try reader.seek(toOffset: UInt64(offset))
-            self.offset = offset
-            self.hash = hash
-        }
+        try history.save(items)
     }
 }

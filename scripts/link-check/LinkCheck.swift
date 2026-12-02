@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import Darwin
@@ -13,12 +14,42 @@ struct LinkCheck {
             exit(0)
         }
         let link = MacLink()
+        let scratch = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        let suite = "PaperClip.LinkCheck.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let transfers = FileTransfers(send: { message, completion in
+            if !link.send(message, completion: completion) { completion(false) }
+        }, defaults: defaults, storage: scratch.appendingPathComponent("Transfers"))
+        transfers.destination = scratch.appendingPathComponent("Received")
+        try! FileManager.default.createDirectory(at: transfers.destination, withIntermediateDirectories: true)
+        let fixture = scratch.appendingPathComponent("swift-fixture.bin")
+        let fixtureSize = 965 * 1024
+        try! Data((0..<fixtureSize).map { UInt8(truncatingIfNeeded: $0 * 31 + 19) }).write(to: fixture)
+        transfers.setPaired(true)
         let bluetoothPeer = BluetoothProtocolHarness()
         let observer = link.$pairingURL.compactMap { $0 }.sink {
             print($0.absoluteString)
         }
-        link.onConnectionChanged = { print($0 ? "connected" : "disconnected") }
+        link.onConnectionChanged = { connected in
+            transfers.setConnected(connected)
+            print(connected ? "connected" : "disconnected")
+        }
         link.onMessage = { message, completion in
+            if let type = message["type"] as? String, type.hasPrefix("file") {
+                transfers.receive(message, completion: completion)
+                return
+            }
+            if message["type"] as? String == "testFileSend" {
+                transfers.offer([fixture])
+                completion()
+                return
+            }
+            if let event = message["event"] as? String, message["type"] as? String == "testLifecycle" {
+                let center = NSWorkspace.shared.notificationCenter
+                center.post(name: event == "sleep" ? NSWorkspace.willSleepNotification : NSWorkspace.didWakeNotification, object: nil)
+                completion()
+                return
+            }
             guard message["type"] as? String == "test" else {
                 completion()
                 return
@@ -48,6 +79,7 @@ struct LinkCheck {
                 link.setPairingVisible(false)
                 link.unpair()
                 link.stop()
+                UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
                 exit(0)
             }
         }
@@ -59,7 +91,7 @@ struct LinkCheck {
         var chunks: [Data] = []
         var writable = false
         var finished = false
-        let stream = LinkBluetoothStream { chunk in
+        let stream = LinkBluetoothStream(packetSize: { 20 }) { chunk in
             if chunks.count == 1 && !writable { return false }
             chunks.append(chunk)
             return true
@@ -123,12 +155,19 @@ private final class BluetoothProtocolHarness {
         let socket = LinkSocket(stream, route: .bluetooth, secret: secret, computerName: "Mac")
         self.socket = socket
         socket.authorize = { _, _ in true }
-        socket.onReady = { $0.send(["type": "presence", "state": "awake"]) }
+        socket.onReady = {
+            if !$0.isProximity { $0.send(["type": "presence", "state": "awake"]) }
+        }
         socket.onMessage = { socket, message, completion in
             defer { completion() }
             switch message["type"] as? String {
             case "ping": socket.send(["type": "pong", "id": message["id"] as? String ?? ""])
-            case "battery": socket.send(message)
+            case "battery", "clipboard": socket.send(message)
+            case "proximitySample" where socket.isProximity: socket.send(message)
+            case "testLANHint":
+                for host in ["192.168.1.42", "192.168.1.42", "192.168.160.58"] {
+                    socket.send(["type": "presence", "state": "awake", "lan": ["host": host, "port": 33110]])
+                }
             default: break
             }
         }
