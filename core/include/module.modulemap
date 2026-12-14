@@ -1,0 +1,4 @@
+module PaperClipCore {
+    header "PaperClipCore.h"
+    export *
+}

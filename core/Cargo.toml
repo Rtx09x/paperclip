@@ -1,0 +1,18 @@
+[package]
+name = "paperclip-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+if-addrs = "0.14"
+qrcode = { version = "0.14", default-features = false }
+ring = "0.17"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
